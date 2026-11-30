@@ -790,6 +790,10 @@ impl<K: Sink> Ctx<K> {
 	/// halted. Unreadable directories are reported.
 	async fn chain(&self, st: &mut Scratch<K::State>, mut job: Job) {
 		loop {
+			// Native listings never suspend, and the queue hands over jobs
+			// without waiting: spend the task's coop budget so the walk's
+			// consumer, an abort and other tasks still get the worker.
+			tokio::task::consume_budget().await;
 			if self.shared.halted() {
 				break;
 			}
@@ -980,6 +984,12 @@ impl<K: Sink> Ctx<K> {
 			items.reserve(listing.len());
 		}
 		let mut collected = 0usize;
+		volatile.clear();
+		if !rel.is_empty() {
+			volatile.extend_from_slice(rel);
+			volatile.push(b'/');
+		}
+		let stem = volatile.len();
 		let mut held: Option<Arc<Held>> = None;
 		for record in listing.records() {
 			if self.shared.halted() {
@@ -1000,30 +1010,15 @@ impl<K: Sink> Ctx<K> {
 				mtime = Some(info.stamp.mtime);
 			}
 			let is_dir = file_type == FileType::Dir;
-			let kept = (K::COLLECTS || (is_dir && descend)).then(|| {
-				if rel.is_empty() {
-					arena.push(&[name])
-				} else {
-					arena.push(&[rel, b"/", name])
-				}
-			});
-			let path: &[u8] = if let Some(bytes) = kept {
-				// SAFETY: the arena outlives the walk.
-				unsafe { bytes.get() }
-			} else {
-				volatile.clear();
-				if !rel.is_empty() {
-					volatile.extend_from_slice(rel);
-					volatile.push(b'/');
-				}
-				volatile.extend_from_slice(name);
-				volatile.as_slice()
-			};
+			volatile.truncate(stem);
+			volatile.extend_from_slice(name);
+			let path = volatile.as_slice();
 			if let Some(ignorer) = &self.ignorer
 				&& ignorer.ignored(frame.map(|frame| &**frame), path, is_dir, ign)
 			{
 				continue;
 			}
+			let mut kept = None;
 			let mut entry = Entry { path, file_type, depth, size, mtime };
 			let mut worker = Worker { fs: &self.fs, root: &self.root, abs: &mut *abs };
 			match self.sink.visit(&mut worker, &mut entry, &mut batch) {
@@ -1034,9 +1029,9 @@ impl<K: Sink> Ctx<K> {
 				Action::SkipDir => continue,
 				Action::Skip => {},
 				Action::Continue => {
-					if K::COLLECTS
-						&& let Some(bytes) = kept
-					{
+					if K::COLLECTS {
+						let bytes = arena.push(&[path]);
+						kept = Some(bytes);
 						let stored = Stored {
 							path: bytes,
 							file_type: entry.file_type,
@@ -1057,7 +1052,7 @@ impl<K: Sink> Ctx<K> {
 			if !is_dir || !descend || self.fences.contains(path) {
 				continue;
 			}
-			let Some(bytes) = kept else { continue };
+			let bytes = kept.unwrap_or_else(|| arena.push(&[path]));
 			// A linked directory opens by path: `open_child` refuses symlinks.
 			let parent = match dir {
 				Some(dir) if record.file_type != FileType::Symlink => {

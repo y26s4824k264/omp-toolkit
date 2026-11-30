@@ -19,6 +19,11 @@ pub fn resolve_root(root: &Path) -> Result<PathBuf> {
         "project root is not a directory: {}",
         canonical.display()
     );
+    ensure!(
+        canonical.parent().is_some(),
+        "refusing to use filesystem root as project root: {} (pass a specific repository or subdirectory instead)",
+        canonical.display()
+    );
     Ok(canonical)
 }
 
@@ -380,5 +385,18 @@ mod tests {
             (1, 18)
         );
         Ok(())
+    }
+
+    #[test]
+    fn resolve_root_rejects_filesystem_root() {
+        #[cfg(windows)]
+        let fs_root = Path::new(r"C:\");
+        #[cfg(not(windows))]
+        let fs_root = Path::new("/");
+        let err = resolve_root(fs_root).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to use filesystem root"),
+            "unexpected error: {err}"
+        );
     }
 }

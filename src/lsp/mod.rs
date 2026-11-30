@@ -20,8 +20,8 @@ use crate::{
     lsp::{
         client::LspClient,
         config::{
-            ResolvedServer, ServerDef, is_vue_file, load_definitions, resolve_vue_ts_companion,
-            select_servers, server_status,
+            ResolvedServer, ServerDef, is_vue_file, load_definitions, load_idle_timeout,
+            resolve_vue_ts_companion, select_servers, server_status,
         },
         edit::{FileMove, apply_or_preview_workspace_edits, collect_workspace_edits},
         pool::LspPool,
@@ -71,6 +71,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
     let root = resolve_root(&input.root)?;
     let timeout = Duration::from_secs(input.timeout_sec.unwrap_or(25).clamp(5, 120));
     let defs = load_definitions(&root)?;
+    let idle_timeout = load_idle_timeout(&root)?;
 
     match action.as_str() {
         "status" => {
@@ -78,7 +79,14 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                 .active_servers()
                 .await
                 .into_iter()
-                .map(|(name, ws)| json!({ "name": name, "workspace_root": ws }))
+                .map(|info| {
+                    json!({
+                        "name": info.name,
+                        "workspace_root": info.workspace_root,
+                        "idle_secs": info.idle_secs,
+                        "idle_timeout_ms": info.idle_timeout_ms.unwrap_or(0),
+                    })
+                })
                 .collect();
             let servers = server_status(&defs, &root);
             let available_matching: Vec<&Value> = servers
@@ -92,6 +100,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                 .collect();
             Ok(json!({
                 "root": root,
+                "idle_timeout_ms": idle_timeout.map(|d| d.as_millis() as u64).unwrap_or(0),
                 "active_connections": active,
                 "ready_for_project": available_matching,
                 "installed_servers": installed_servers,
@@ -141,7 +150,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                 let mut servers_used = Vec::new();
                 let mut errors = Vec::new();
                 for srv in selected {
-                    match get_or_start_server(pool, &defs, &root, srv, timeout).await {
+                    match get_or_start_server(pool, &defs, &root, srv, timeout, idle_timeout).await {
                         Ok(client) => {
                             let _ = client.reconcile_open_files().await;
                             match client.diagnostics(&abs, timeout).await {
@@ -183,7 +192,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             let mut servers = Vec::new();
             let mut failures = Vec::new();
             for srv in candidates {
-                match pool.get_or_start(&srv, timeout).await {
+                match pool.get_or_start(&srv, timeout, idle_timeout).await {
                     Ok(client) => {
                         if !client.supports("workspaceSymbolProvider", "workspace/symbol").await {
                             continue;
@@ -241,7 +250,9 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             let mut failures = Vec::new();
             let mut empty_fallback: Option<Value> = None;
             for srv in candidates {
-                let client = match get_or_start_server(pool, &defs, &root, &srv, timeout).await {
+                let client =
+                    match get_or_start_server(pool, &defs, &root, &srv, timeout, idle_timeout).await
+                    {
                     Ok(c) => c,
                     Err(e) => {
                         failures.push(format!("{}: {e:#}", srv.def.name));
@@ -340,7 +351,9 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             );
             let mut failures = Vec::new();
             for srv in candidates {
-                let client = match get_or_start_server(pool, &defs, &root, &srv, timeout).await {
+                let client =
+                    match get_or_start_server(pool, &defs, &root, &srv, timeout, idle_timeout).await
+                    {
                     Ok(c) => c,
                     Err(e) => {
                         failures.push(format!("{}: {e:#}", srv.def.name));
@@ -419,7 +432,9 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             let mut clients_used = Vec::new();
 
             for srv in candidates {
-                let Ok(client) = get_or_start_server(pool, &defs, &root, &srv, timeout).await else {
+                let Ok(client) =
+                    get_or_start_server(pool, &defs, &root, &srv, timeout, idle_timeout).await
+                else {
                     continue;
                 };
                 if !client.supports_will_rename_files().await {
@@ -490,15 +505,21 @@ async fn get_or_start_server(
     root: &Path,
     srv: &ResolvedServer,
     timeout: Duration,
+    idle_timeout: Option<Duration>,
 ) -> Result<std::sync::Arc<LspClient>> {
     if srv.def.name == "vue-language-server" {
         let bridge = match resolve_vue_ts_companion(defs, root, &srv.workspace_root) {
-            Some(companion) => pool.get_or_start(&companion, timeout).await.ok(),
+            Some(companion) => pool
+                .get_or_start(&companion, timeout, idle_timeout)
+                .await
+                .ok(),
             None => None,
         };
-        return pool.get_or_start_with_bridge(srv, timeout, bridge).await;
+        return pool
+            .get_or_start_with_bridge(srv, timeout, idle_timeout, bridge)
+            .await;
     }
-    pool.get_or_start(srv, timeout).await
+    pool.get_or_start(srv, timeout, idle_timeout).await
 }
 
 fn format_diagnostic(server: &str, item: &Value) -> Value {

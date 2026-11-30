@@ -58,11 +58,18 @@ pub fn compile_pattern(
 	lang: SupportLang,
 ) -> Result<Pattern> {
 	let selector = selector.map(str::trim).filter(|s| !s.is_empty());
+	let go_buf;
+	let effective_pattern = if lang == SupportLang::Go && !pattern.ends_with('\n') {
+		go_buf = format!("{pattern}\n");
+		go_buf.as_str()
+	} else {
+		pattern
+	};
 	let mut compiled = if let Some(selector) = selector {
-		Pattern::contextual(pattern, selector, lang)
+		Pattern::contextual(effective_pattern, selector, lang)
 			.map_err(|err| anyhow!("Invalid pattern: {err}"))?
 	} else {
-		match Pattern::try_new(pattern, lang) {
+		match Pattern::try_new(effective_pattern, lang) {
 			Ok(compiled) => compiled,
 			// A fragment like `"key": $V` parses to multiple root nodes and is
 			// rejected as `MultipleNode`; auto-wrap it in a single-node context
@@ -315,5 +322,106 @@ mod tests {
 		];
 		let output = apply_edits(source, &edits).expect("identical edits should collapse to one");
 		assert_eq!(output, "axef");
+	}
+
+	#[test]
+	fn go_expression_and_declaration_patterns_compile_without_trailing_newline() {
+		let source = "\
+package demo
+
+type Service struct {
+	name string
+}
+
+func (s *Service) Run(ctx int) error {
+	val, err := s.DiscoverFrameComponents(ctx, 1, 2)
+	if err != nil {
+		return err
+	}
+	_ = val
+	_ = a.Service.DiscoverFrameComponents(ctx)
+	return nil
+}
+";
+		let ast = SupportLang::Go.ast_grep(source);
+
+		let calls = ast
+			.root()
+			.find_all(
+				compile_pattern(
+					"$X.DiscoverFrameComponents($$$ARGS)",
+					None,
+					&MatchStrictness::Smart,
+					SupportLang::Go,
+				)
+				.expect("call pattern compiles"),
+			)
+			.count();
+		assert_eq!(calls, 2);
+
+		let selectors = ast
+			.root()
+			.find_all(
+				compile_pattern(
+					"$X.DiscoverFrameComponents",
+					None,
+					&MatchStrictness::Smart,
+					SupportLang::Go,
+				)
+				.expect("selector pattern compiles"),
+			)
+			.count();
+		assert_eq!(selectors, 2);
+
+		let short_decls = ast
+			.root()
+			.find_all(
+				compile_pattern("$A := $B", None, &MatchStrictness::Smart, SupportLang::Go)
+					.expect("short var decl compiles"),
+			)
+			.count();
+		assert_eq!(short_decls, 1);
+
+		let if_stmts = ast
+			.root()
+			.find_all(
+				compile_pattern(
+					"if err != nil { return $ERR }",
+					None,
+					&MatchStrictness::Smart,
+					SupportLang::Go,
+				)
+				.expect("if stmt compiles"),
+			)
+			.count();
+		assert_eq!(if_stmts, 1);
+
+		let methods = ast
+			.root()
+			.find_all(
+				compile_pattern(
+					"func ($R $T) $NAME($$$P) $RET { $$$B }",
+					None,
+					&MatchStrictness::Smart,
+					SupportLang::Go,
+				)
+				.expect("method decl compiles"),
+			)
+			.count();
+		assert_eq!(methods, 1);
+
+		let structs = ast
+			.root()
+			.find_all(
+				compile_pattern(
+					"type $NAME struct { $$$FIELDS }",
+					None,
+					&MatchStrictness::Smart,
+					SupportLang::Go,
+				)
+				.expect("struct decl compiles"),
+			)
+			.count();
+		assert_eq!(structs, 1);
 	}
 }

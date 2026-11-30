@@ -14,6 +14,9 @@ use serde_json::{Map, Value};
 
 const DEFAULTS_JSON: &str = include_str!("../../assets/lsp-defaults.json");
 
+/// Default idle timeout before warm LSP servers shut down automatically (15 minutes).
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
+
 const REQUIRES_MARKERS: &[&str] = &["biome", "denols", "eslint", "helm-ls", "tailwindcss"];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -63,8 +66,50 @@ pub struct ResolvedServer {
 
 #[derive(Debug, Deserialize)]
 struct ProjectOverrideFile {
+    #[serde(default, rename = "idleTimeoutMs")]
+    idle_timeout_ms: Option<u64>,
     #[serde(default)]
     servers: BTreeMap<String, Value>,
+}
+
+/// Resolve the idle shutdown timeout for warm LSP servers under `root`.
+///
+/// Defaults to 15 minutes (`DEFAULT_IDLE_TIMEOUT_MS`), overridable via
+/// `OMP_LSP_IDLE_TIMEOUT_MS` or `idleTimeoutMs` in `.omp/lsp.json` /
+/// `.lsp.json` / `lsp.json` (`0` disables automatic idle shutdown).
+pub fn load_idle_timeout(root: &Path) -> Result<Option<std::time::Duration>> {
+    let env_val = env::var("OMP_LSP_IDLE_TIMEOUT_MS").ok();
+    load_idle_timeout_with_env(root, env_val.as_deref())
+}
+
+fn load_idle_timeout_with_env(
+    root: &Path,
+    env_override: Option<&str>,
+) -> Result<Option<std::time::Duration>> {
+    let mut timeout_ms = DEFAULT_IDLE_TIMEOUT_MS;
+    if let Some(raw_env) = env_override
+        && let Ok(parsed) = raw_env.trim().parse::<u64>()
+    {
+        timeout_ms = parsed;
+    }
+    for rel in [".omp/lsp.json", ".lsp.json", "lsp.json"] {
+        let path = root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("read LSP config {}", path.display()))?;
+        let parsed: ProjectOverrideFile = serde_json::from_str(&raw)
+            .with_context(|| format!("parse LSP config {}", path.display()))?;
+        if let Some(ms) = parsed.idle_timeout_ms {
+            timeout_ms = ms;
+        }
+    }
+    Ok(if timeout_ms == 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_millis(timeout_ms))
+    })
 }
 
 /// Load built-in OMP defaults merged with any project-local LSP configuration.
@@ -732,6 +777,33 @@ mod tests {
         let companion = resolve_vue_ts_companion(&defs, &root, &app).unwrap();
         assert_eq!(companion.def.name, "typescript-language-server");
         assert!(companion.def.init_options["plugins"].as_array().unwrap().iter().any(|p| p["name"] == "@vue/typescript-plugin"));
+        Ok(())
+    }
+
+    #[test]
+    fn loads_default_and_overridden_idle_timeouts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+
+        assert_eq!(
+            load_idle_timeout_with_env(root, None)?,
+            Some(std::time::Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS))
+        );
+        assert_eq!(
+            load_idle_timeout_with_env(root, Some("45000"))?,
+            Some(std::time::Duration::from_millis(45_000))
+        );
+        assert_eq!(load_idle_timeout_with_env(root, Some("0"))?, None);
+
+        fs::create_dir_all(root.join(".omp"))?;
+        fs::write(root.join(".omp/lsp.json"), r#"{"idleTimeoutMs": 120000}"#)?;
+        assert_eq!(
+            load_idle_timeout_with_env(root, None)?,
+            Some(std::time::Duration::from_millis(120_000))
+        );
+
+        fs::write(root.join("lsp.json"), r#"{"idleTimeoutMs": 0}"#)?;
+        assert_eq!(load_idle_timeout_with_env(root, Some("45000"))?, None);
         Ok(())
     }
 }

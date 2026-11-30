@@ -2,7 +2,7 @@
 //! `code_summary`, `code_outline`, `ast_grep`, `ast_edit`, `lsp`, `debug`,
 //! `minimize_output`, and `git_conflicts`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use rmcp::{
@@ -140,8 +140,10 @@ impl ServerHandler for OmpMcpServer {
 pub async fn serve_stdio() -> Result<()> {
     let server = OmpMcpServer::new();
     let cleanup = server.clone();
+    let reaper = server.lsp_pool.spawn_idle_reaper(Duration::from_secs(60));
     let running = server.serve(stdio()).await?;
     let wait_res = running.waiting().await;
+    reaper.abort();
     cleanup.shutdown().await;
     wait_res?;
     Ok(())

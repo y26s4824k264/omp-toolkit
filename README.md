@@ -20,7 +20,7 @@ A lean, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/o
 | `code_outline` | Read-only | Instant tree-sitter symbol map (functions, structs, classes, interfaces, methods & exact line ranges) with zero LSP startup cost. |
 | `ast_grep` | Read-only | Full-repository parallel AST search (`omp-ast` + `omp-xfs`) with `.gitignore`/worktree awareness, globs, automatic per-file language detection, multi-pattern captures, and pagination. |
 | `ast_edit` | Dry-run default | Full-repository parallel AST structural rewrites with mandatory post-rewrite tree-sitter syntax checks. Previews unified diff (`apply: false`) or writes atomically (`apply: true`). |
-| `lsp` | Persistent pool | Cross-platform warm LSP pool (auto-syncs external edits made by your host agent). Bundles OMP's 55-server `defaults.json` (+ `.omp/lsp.json` overrides). Supports `status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`, `rename`, and `rename_file` (`workspace/willRenameFiles`). |
+| `lsp` | Persistent pool | Cross-platform warm LSP pool (auto-syncs external edits made by your host agent, auto-reaps servers idle for 15 min unless `idleTimeoutMs: 0`). Bundles OMP's 55-server `defaults.json` (+ `.omp/lsp.json` overrides). Supports `status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`, `rename`, and `rename_file` (`workspace/willRenameFiles`). |
 | `debug` | Persistent sessions | Cross-platform multi-session DAP debugger using OMP's 14-adapter `defaults.json` (both stdio & TCP socket adapters like `dlv`/`codelldb`). Supports `launch`, `attach`, conditional breakpoints, stepping, `threads`, `stack_trace`, `scopes`, `variables`, `evaluate`, `output`, and `terminate`. |
 | `minimize_output` | Read-only | Standalone extraction of OMP's command-aware output minimizer (20+ Rust filters + 67 TOML pipelines for `cargo`, `git`, `pytest`, `jest`, `tsc`, `go`, `docker`, `gradle`, etc.) — works on non-zero exit codes without bundling bash. |
 | `git_conflicts` | Dry-run default | Inspired by OMP's `conflict://` workflow: parallel full-repo scan for 2-way & diff3 3-way Git conflict markers, plus structured batch resolution (`ours`, `theirs`, `base`, `both`, `both_reverse`, `delete`, or `custom` with `@ours`/`@theirs`/`@base`/`@both` tokens), CRLF-safe, diff preview by default. |
@@ -31,7 +31,7 @@ A lean, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/o
 
 | Software | One-Click Command | Integration Method |
 | --- | --- | --- |
-| **Google Antigravity (AGY)** | `./install.sh --client antigravity` | Native toggleable plugin at `~/.gemini/config/plugins/omp-toolkit/` (`plugin.json` + `mcp_config.json` + progressive `SKILL.md`) |
+| **Google Antigravity (AGY)** | `./install.sh --client antigravity` | Native toggleable plugin at `~/.gemini/config/plugins/omp-toolkit/` (`plugin.json` + eager-configured `mcp_config.json` + `rules/AGENTS.md` + `SKILL.md`) |
 | **Antigravity (MCP only)** | `./install.sh --client antigravity-mcp` | Global `~/.gemini/config/mcp_config.json` |
 | **WorkBuddy (Tencent)** | `./install.sh --client workbuddy` | `~/.workbuddy-ai/mcp.json` (or shared `~/.codebuddy/.mcp.json`) with `type: stdio`; also `--print workbuddy` for UI Connectors |
 | **CodeBuddy (Tencent)** | `./install.sh --client codebuddy` | `~/.codebuddy/.mcp.json` (`mcpServers.omp`, `type: stdio`) |

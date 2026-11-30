@@ -252,7 +252,8 @@ pub async fn discover(fs: &Fs, root: &Path, opts: &Discover) -> Result<Vec<Candi
 					.is_none_or(|include| include.matches(entry.path))
 					&& !excluded(entry.path)
 					&& match (lang, SupportLang::from_path(entry.rel_path())) {
-						(Some(_), None) | (None, Some(_)) => true,
+						(Some(_), None) => include.is_some(),
+						(None, Some(_)) => true,
 						(None, None) => false,
 						(Some(lang), Some(found)) => found.parses_as(lang),
 					} =>

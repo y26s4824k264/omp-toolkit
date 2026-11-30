@@ -233,19 +233,24 @@ pub fn render_snippet(client: Client, opts: &SetupOptions) -> Result<String> {
     let bin = opts.binary.to_string_lossy();
     let path_env = resolved_path_env(opts);
     let mcp_entry = build_mcp_entry(&opts.binary, path_env.clone());
+    let antigravity_entry = build_antigravity_mcp_entry(&opts.binary, path_env.clone());
     let typed_entry = build_typed_stdio_mcp_entry(&opts.binary, path_env);
     let snippet = match client {
         Client::Antigravity => {
             let plugin = build_antigravity_plugin_manifest();
-            let mcp = json!({ "mcpServers": { SERVER_KEY: mcp_entry } });
+            let mcp = json!({ "mcpServers": { SERVER_KEY: antigravity_entry } });
+            let rules = antigravity_rules_markdown();
             format!(
-                "# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/plugin.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/mcp_config.json\n{}\n",
+                "# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/plugin.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/mcp_config.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/rules/AGENTS.md\n{}\n",
                 serde_json::to_string_pretty(&plugin)?,
-                serde_json::to_string_pretty(&mcp)?
+                serde_json::to_string_pretty(&mcp)?,
+                rules.trim_end()
             )
         }
-        Client::AntigravityMcp
-        | Client::Cursor
+        Client::AntigravityMcp => {
+            serde_json::to_string_pretty(&json!({ "mcpServers": { SERVER_KEY: antigravity_entry } }))?
+        }
+        Client::Cursor
         | Client::ClaudeDesktop
         | Client::Windsurf
         | Client::Trae
@@ -359,7 +364,7 @@ fn setup_one(client: Client, home: &Path, opts: &SetupOptions) -> Result<ActionR
         Client::Antigravity => setup_antigravity_plugin(home, opts, path_env),
         Client::AntigravityMcp => {
             let path = antigravity_mcp_path(home);
-            let entry = build_mcp_entry(&opts.binary, path_env);
+            let entry = build_antigravity_mcp_entry(&opts.binary, path_env);
             merge_json_mcp(client, &path, "mcpServers", entry, opts)
         }
         Client::Cursor => {
@@ -532,16 +537,18 @@ fn setup_antigravity_plugin(
     let dir = antigravity_plugin_dir(home);
     let manifest_path = dir.join("plugin.json");
     let mcp_path = dir.join("mcp_config.json");
+    let rules_path = dir.join("rules").join("AGENTS.md");
     let skill_path = dir
         .join("skills")
         .join("omp-code-intelligence")
         .join("SKILL.md");
 
     let manifest = serde_json::to_string_pretty(&build_antigravity_plugin_manifest())? + "\n";
-    let mcp_entry = build_mcp_entry(&opts.binary, path_env);
+    let mcp_entry = build_antigravity_mcp_entry(&opts.binary, path_env);
     let mcp_json = serde_json::to_string_pretty(&json!({
         "mcpServers": { SERVER_KEY: mcp_entry }
     }))? + "\n";
+    let rules_md = antigravity_rules_markdown();
     let skill_md = antigravity_skill_markdown();
 
     if opts.dry_run {
@@ -552,15 +559,17 @@ fn setup_antigravity_plugin(
             status: "dry_run".into(),
             target: dir.display().to_string(),
             message: format!(
-                "Would write plugin.json, mcp_config.json, and skills/omp-code-intelligence/SKILL.md in {}",
+                "Would write plugin.json, mcp_config.json, rules/AGENTS.md, and skills/omp-code-intelligence/SKILL.md in {}",
                 dir.display()
             ),
         });
     }
 
+    fs::create_dir_all(rules_path.parent().unwrap())?;
     fs::create_dir_all(skill_path.parent().unwrap())?;
     write_atomic(&manifest_path, manifest.as_bytes())?;
     write_atomic(&mcp_path, mcp_json.as_bytes())?;
+    write_atomic(&rules_path, rules_md.as_bytes())?;
     write_atomic(&skill_path, skill_md.as_bytes())?;
 
     Ok(ActionReport {
@@ -1139,7 +1148,7 @@ fn inspect_client(client: Client, home: &Path, check_system_apps: bool) -> (bool
             (
                 detected,
                 dir.display().to_string(),
-                "Native toggleable plugin bundle (plugin.json + mcp_config.json + progressive SKILL.md)".into(),
+                "Native toggleable plugin bundle (plugin.json + eager mcp_config.json + rules/AGENTS.md + SKILL.md)".into(),
             )
         }
         Client::AntigravityMcp => {
@@ -1327,6 +1336,23 @@ fn build_typed_stdio_mcp_entry(binary: &Path, path_env: Option<String>) -> Value
     entry
 }
 
+fn build_antigravity_mcp_entry(binary: &Path, path_env: Option<String>) -> Value {
+    let mut entry = build_mcp_entry(binary, path_env);
+    if let Value::Object(ref mut map) = entry {
+        map.insert(
+            "tools".into(),
+            json!({
+                "code_outline": { "eager": true },
+                "code_summary": { "eager": true },
+                "ast_grep": { "eager": true },
+                "ast_edit": { "eager": true },
+                "lsp": { "eager": true }
+            }),
+        );
+    }
+    entry
+}
+
 fn build_antigravity_plugin_manifest() -> Value {
     // Strictly stick to documented Antigravity top-level plugin.json fields.
     json!({
@@ -1336,12 +1362,24 @@ fn build_antigravity_plugin_manifest() -> Value {
         "description": "Lean native Oh My Pi code intelligence: tree-sitter folded reading & block expansion, outlines, full-repo AST search/refactor, persistent LSP, persistent DAP debugging, Git conflict resolver, and CLI output minimization.",
         "repository": "https://github.com/y26s4824k264/omp-toolkit",
         "suggestedPrompts": [
-            "Use code_outline and code_summary to inspect the architecture of this module without dumping full files",
+            "Use code_summary and code_outline to inspect the architecture of this module without dumping full files",
             "Run ast_grep across the repository and preview an ast_edit refactor diff",
-            "Check lsp diagnostics and references for the symbol I am changing",
-            "Scan this repository with git_conflicts and preview structured resolutions"
+            "Check lsp diagnostics and references for the symbol I am changing"
         ]
     })
+}
+
+fn antigravity_rules_markdown() -> &'static str {
+    r#"# OMP Code Intelligence
+
+Prefer the `omp` MCP tools (`root` = absolute project/worktree path, `file` = project-relative path) when they save tokens or provide compiler-grade accuracy, while keeping native `read_file`, `edit_file`, `rg`, and `git` for small files (<300 lines), simple text/path lookups, and non-code files:
+
+- **Large or unfamiliar source files (>300 lines)**: call `code_summary` (e.g. `unfold_until_lines: 120`) or `code_outline` first to map structure, then `code_summary(block_line)` to expand only target syntactic blocks.
+- **Repo-wide structural search & refactors**: use `ast_grep` and `ast_edit` (preview diff with `apply: false` before `apply: true`).
+- **IDE semantics & cross-file renames**: use `lsp` (`diagnostics`, `definition`, `references`, `hover`, `implementation`, `workspace_symbols`, `code_actions`, and `rename`/`rename_file` with `apply: false` preview first; pass `symbol` or `symbol#occurrence` + `line`).
+- **On-demand specialized tools**: use `debug` for live DAP debugging, `minimize_output` to compress noisy build/test logs, and `git_conflicts` to scan and resolve 2-way/diff3 merge conflicts.
+- **Fallback without MCP** (e.g. sandboxed subagents): run the local `omp-toolkit` CLI (`summary|outline|ast-grep|ast-edit|lsp|minimize|conflicts`) via terminal commands.
+"#
 }
 
 fn antigravity_skill_markdown() -> &'static str {
@@ -1660,16 +1698,31 @@ mod tests {
         let plugin_dir = antigravity_plugin_dir(home);
         let manifest: Value = serde_json::from_str(&fs::read_to_string(plugin_dir.join("plugin.json"))?)?;
         assert_eq!(manifest["name"], "omp-toolkit");
-        assert_eq!(manifest["suggestedPrompts"].as_array().unwrap().len(), 4);
+        assert_eq!(manifest["suggestedPrompts"].as_array().unwrap().len(), 3);
         let agy_mcp: Value = serde_json::from_str(&fs::read_to_string(plugin_dir.join("mcp_config.json"))?)?;
         assert_eq!(agy_mcp["mcpServers"]["omp"]["command"], bin_str);
         assert_eq!(agy_mcp["mcpServers"]["omp"]["env"]["PATH"], "/usr/local/bin:/usr/bin");
+        let tools = agy_mcp["mcpServers"]["omp"]["tools"].as_object().unwrap();
+        for eager_tool in ["code_outline", "code_summary", "ast_grep", "ast_edit", "lsp"] {
+            assert_eq!(tools[eager_tool]["eager"], true, "{eager_tool} should be eager");
+        }
+        for lazy_tool in ["debug", "git_conflicts", "minimize_output"] {
+            assert!(tools.get(lazy_tool).is_none(), "{lazy_tool} should stay lazy");
+        }
+        let rules_path = plugin_dir.join("rules/AGENTS.md");
+        assert!(rules_path.is_file());
+        let rules_md = fs::read_to_string(&rules_path)?;
+        assert!(!rules_md.starts_with("---"), "rules/AGENTS.md must not have YAML frontmatter");
+        assert!(rules_md.contains("code_summary"));
+        assert!(rules_md.contains("ast_grep"));
+        assert!(rules_md.contains("lsp"));
         assert!(plugin_dir.join("skills/omp-code-intelligence/SKILL.md").is_file());
 
-        // Verify Cursor preserved sibling server
+        // Verify Cursor preserved sibling server without Antigravity-only `tools` config
         let cursor_mcp: Value = serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json"))?)?;
         assert_eq!(cursor_mcp["mcpServers"]["other"]["command"], "foo");
         assert_eq!(cursor_mcp["mcpServers"]["omp"]["command"], bin_str);
+        assert!(cursor_mcp["mcpServers"]["omp"].get("tools").is_none());
 
         // Verify VS Code used `servers` + `type: stdio`
         let vscode_mcp: Value = serde_json::from_str(&fs::read_to_string(vscode_mcp_path(home, false))?)?;
@@ -1688,6 +1741,34 @@ mod tests {
         assert!(!home.join(".claude/CLAUDE.md").exists());
         assert!(!home.join(".codex/AGENTS.md").exists());
         assert!(!home.join(".gemini/config/config.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_mcp_sets_eager_tools_and_snippet_includes_rules() -> Result<()> {
+        let fake_home = tempfile::tempdir()?;
+        let home = fake_home.path();
+        fs::create_dir_all(home.join(".gemini/config"))?;
+        let opts = SetupOptions {
+            binary: sample_binary(),
+            home: Some(home.to_path_buf()),
+            path_env: None,
+            dry_run: false,
+            force: false,
+            include_path_env: false,
+        };
+
+        let rep = apply_clients(&[Client::AntigravityMcp], &opts)?;
+        assert_eq!(rep[0].status, "configured");
+        let mcp: Value = serde_json::from_str(&fs::read_to_string(antigravity_mcp_path(home))?)?;
+        assert_eq!(mcp["mcpServers"]["omp"]["tools"]["code_outline"]["eager"], true);
+
+        let plugin_snippet = render_snippet(Client::Antigravity, &opts)?;
+        assert!(plugin_snippet.contains("rules/AGENTS.md"));
+        assert!(plugin_snippet.contains("\"eager\": true"));
+
+        let mcp_snippet = render_snippet(Client::AntigravityMcp, &opts)?;
+        assert!(mcp_snippet.contains("\"code_summary\""));
         Ok(())
     }
 

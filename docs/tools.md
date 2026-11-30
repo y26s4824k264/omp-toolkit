@@ -89,7 +89,7 @@ Applies ordered structural `{ pattern, rewrite }` rules across matching files, v
 
 Reuses warm language servers per `(server, workspace_root)` across tool calls and automatically reconciles external disk edits (`didChange` + `didSave`) before every query so it stays in sync with your host agent's native file edits.
 
-Built-in catalog: **55 language servers** from Oh My Pi's `defaults.json`, overridable per project via `.omp/lsp.json`, `.lsp.json`, or `lsp.json`.
+Built-in catalog: **55 language servers** from Oh My Pi's `defaults.json`, overridable per project via `.omp/lsp.json`, `.lsp.json`, or `lsp.json`. Idle servers shut down automatically after **15 minutes** of inactivity (`900000` ms) to save memory; set `"idleTimeoutMs": 0` in `.omp/lsp.json` or `OMP_LSP_IDLE_TIMEOUT_MS=0` to keep them running indefinitely.
 
 **Actions**
 | `action` | Key Parameters | Behavior |

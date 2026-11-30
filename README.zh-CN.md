@@ -20,7 +20,7 @@
 | `code_outline` | 只读 | Tree-sitter 毫秒级符号大纲（函数、结构体、类、接口、方法及精确起止行号），无需等待 LSP 启动。 |
 | `ast_grep` | 只读 | 全仓并行 AST 结构搜索（`omp-ast` + `omp-xfs`），自动遵守 `.gitignore`/worktree exclude、自动推断语言、支持 glob、多 pattern、元变量捕获与分页。 |
 | `ast_edit` | 默认预览 | 全仓并行 AST 结构化改写，改写后强制执行 tree-sitter 语法校验；默认 `apply: false` 返回 unified diff，`apply: true` 原子写盘。 |
-| `lsp` | 常驻连接池 | 跨平台常驻 LSP 连接池（复用预热语言服务器，每次查询前自动同步宿主 Agent 的外部磁盘改写）。内置 OMP 55 种语言服务器配置（支持 `.omp/lsp.json` 覆盖），支持 `status`、`diagnostics`、`definition`、`references`、`hover`、`type_definition`、`implementation`、`symbols`、`workspace_symbols`、`code_actions`、`rename`、`rename_file`（走 `workspace/willRenameFiles` 自动更新 import）。 |
+| `lsp` | 常驻连接池 | 跨平台常驻 LSP 连接池（复用预热语言服务器，每次查询前自动同步宿主 Agent 的外部磁盘改写，默认空闲 15 分钟自动休眠释放内存，可通过 `idleTimeoutMs: 0` 关闭）。内置 OMP 55 种语言服务器配置（支持 `.omp/lsp.json` 覆盖），支持 `status`、`diagnostics`、`definition`、`references`、`hover`、`type_definition`、`implementation`、`symbols`、`workspace_symbols`、`code_actions`、`rename`、`rename_file`（走 `workspace/willRenameFiles` 自动更新 import）。 |
 | `debug` | 常驻多会话 | 跨平台常驻多会话 DAP 调试器，内置 OMP 14 种适配器配置（同时支持 stdio 与 TCP socket 如 `dlv`/`codelldb`），完整支持 `launch`、`attach`、条件断点、单步、`threads`、`stack_trace`、`scopes`、`variables`、`evaluate`、`output`、`terminate`。 |
 | `minimize_output` | 只读 | 从 OMP `crates/shell` 独立剥离的命令输出压缩器（20+ Rust 过滤器 + 67 个内置 TOML 管道，覆盖 `cargo`、`git`、`pytest`、`jest`、`tsc`、`go`、`docker`、`gradle` 等），不含 bash 引擎，且支持非 0 退出码失败日志摘要。 |
 | `git_conflicts` | 默认预览 | 复刻 OMP `conflict://` 理念：基于 `omp-xfs` 并行扫描全仓 2-way 与 diff3 3-way Git 冲突标记，支持按编号/批量结构化解决（`ours`/`theirs`/`base`/`both`/`both_reverse`/`delete`/`custom` 并支持 `@ours`/`@theirs`/`@base`/`@both` 占位行展开），完美保留 CRLF，默认 diff 预览、`apply: true` 原子写盘。 |
@@ -31,7 +31,7 @@
 
 | 软件 | 一键适配命令 | 适配方式与写入位置 |
 | --- | --- | --- |
-| **Google Antigravity（反重力）** | `./install.sh --client antigravity` | 生成原生可一键开关的插件包 `~/.gemini/config/plugins/omp-toolkit/`（`plugin.json` + `mcp_config.json` + 按需加载 `SKILL.md`） |
+| **Google Antigravity（反重力）** | `./install.sh --client antigravity` | 生成原生可一键开关的插件包 `~/.gemini/config/plugins/omp-toolkit/`（`plugin.json` + 预开启高频工具 `eager` 的 `mcp_config.json` + 常驻 `rules/AGENTS.md` + `SKILL.md`） |
 | **Antigravity（仅全局 MCP）** | `./install.sh --client antigravity-mcp` | 原子合并到 `~/.gemini/config/mcp_config.json` |
 | **腾讯 WorkBuddy** | `./install.sh --client workbuddy` | 原子合并到 `~/.workbuddy-ai/mcp.json`（或共用 `~/.codebuddy/.mcp.json`，带 `type: stdio`）；也可用 `--print workbuddy` 粘贴到桌面端「连接器 → 自定义连接器」 |
 | **腾讯 CodeBuddy（CLI / IDE）** | `./install.sh --client codebuddy` | 原子合并到 `~/.codebuddy/.mcp.json`（`mcpServers.omp`，带 `type: stdio`） |

@@ -301,13 +301,21 @@ async fn glob_double_star_selects_recursively() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discovery_keeps_only_known_languages_unless_one_is_explicit() {
-	let tree = temp_tree(&[("a.ts", "const a = 1;\n"), ("notes.unknownext", "x\n")]);
+async fn discovery_keeps_only_known_languages_unless_glob_or_file_root_is_explicit() {
+	let tree = temp_tree(&[
+		("a.ts", "const a = 1;\n"),
+		("notes.unknownext", "x\n"),
+		("logo.png", "binary"),
+	]);
 	let fs = Fs::native();
 	let known = candidates(&fs, &tree.root, None, None).await;
 	assert_eq!(displays(&known), ["a.ts"]);
-	let explicit = candidates(&fs, &tree.root, None, Some("ts")).await;
-	assert_eq!(displays(&explicit), ["a.ts", "notes.unknownext"]);
+	let explicit_dir = candidates(&fs, &tree.root, None, Some("ts")).await;
+	assert_eq!(displays(&explicit_dir), ["a.ts"]);
+	let explicit_glob = candidates(&fs, &tree.root, Some("*.unknownext"), Some("ts")).await;
+	assert_eq!(displays(&explicit_glob), ["notes.unknownext"]);
+	let single_file = candidates(&fs, &tree.root.join("notes.unknownext"), None, Some("ts")).await;
+	assert_eq!(displays(&single_file), ["notes.unknownext"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
