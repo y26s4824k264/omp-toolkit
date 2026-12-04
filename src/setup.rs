@@ -1402,13 +1402,13 @@ fn build_antigravity_plugin_manifest() -> Value {
 fn antigravity_rules_markdown() -> &'static str {
     r#"# OMP Code Intelligence & Context Hygiene
 
-Use `omp` MCP tools (`root` = absolute project/worktree path, `file` = project-relative path; all 15 tools enforce `<=8.5 KB` inline spill budgeting) alongside native `read_file` for small files (`<=300` lines) or known line ranges:
+Default to `omp` MCP tools for all in-repo code reading, search, editing, and shell work (`root` = absolute project/worktree path, `file` = project-relative path; all 15 tools enforce `<=8.5 KB` inline spill budgeting). Reserve native `read_file` strictly for images/multimodal files or out-of-root `spill_path` logs, and native `run_command` for long-running/background processes:
 
 ## Tool Routing
 - **Locate symbols, references & unfamiliar modules FIRST (`repo_index`)**: prefer `repo_index(action="symbols" | "rank" | "references" | "map")` **before** running broad `rg`/shell scans (external SQLite+FTS5 cache with `stat`+`blake3` fast-skip).
 - **Zero-repeat & multi-source reading (`smart_read`, `code_summary`, `code_outline`)**:
   - Use `code_summary` (`unfold_until_lines: 120` or `block_line`) and `code_outline` for large source files (`>300` lines).
-  - Use `smart_read` for multi-range/tail selectors (`1-40,120-160,-20`), `[path#TAG]` hashline anchors, in-process JSON/JSONL `jaq` queries (`json_query`), read-only SQLite schemas/`SELECT`, `.zip`/`.tar`/`.tar.gz` members, PDF-to-Markdown, and `.ipynb` cells.
+  - Use `smart_read` (including in read-only subagents and known line ranges around diffs) for multi-range/tail selectors (`1-40,120-160,-20`), `[path#TAG]` hashline anchors, in-process JSON/JSONL `jaq` queries (`json_query`), read-only SQLite schemas/`SELECT`, `.zip`/`.tar`/`.tar.gz` members, PDF-to-Markdown, and `.ipynb` cells.
   - All three share the session **ReadLedger** (returns compact `UNCHANGED` capsules or delta diffs on repeats; pass `force: true` only if earlier output was compacted).
 - **Source-code edits — prefer `batch_edit` (single- or multi-file)**: prefer `batch_edit` over native `edit_file` when modifying source code (even single-file edits) so writes automatically get `[file#TAG]` anchor safety, `auto-generated-guard`, and warm post-edit **`lsp_diagnostics`** in one call (`mode: "hunks"` default, or `omp-edit` `hashline`/`apply_patch`/`patch`/`replace`/`sloppy` via `payload`, plus optional inline `verify`). Omit `start_line`/`end_line` for unique blocks; use `best_effort: true` for `>=3` files and `dry_run: true` to preview.
 - **IDE semantics & autonomous LSP (`lsp`)**: `smart_read`/`code_summary` silently pre-warm matching local language servers in the background, and `batch_edit`/`ast_edit` automatically return warm `lsp_diagnostics` after writes (pass `diagnostics: false` to skip). If you ever edit source code via native `edit_file`/`write_file`, automatically run `lsp(action="diagnostics")` on modified files before finishing. Also use `lsp` for `definition`, `references`, `hover`, `implementation`, `workspace_symbols`, `code_actions`, `reload`, and `rename`/`rename_file` (`apply: false` preview first).
@@ -1444,7 +1444,7 @@ description: >-
 
 # OMP Code Intelligence Workflow
 
-Use the self-sufficient `omp` MCP server (all 15 tools enforce `<=8.5 KB` inline spill budgeting) alongside native `read_file` for small files and known line ranges. Check the `[omp-toolkit startup snapshot]` injected by `SessionStart` (Git status, project markers, cached index stats, top project memories, nested `AGENTS.md`) before issuing redundant `ls` or `git status` commands.
+Default to the self-sufficient `omp` MCP server (all 15 tools enforce `<=8.5 KB` inline spill budgeting) for all in-repo source reading, search, editing, and shell tasks; reserve native `read_file` strictly for images/multimodal files and out-of-root `spill_path` logs. Check the `[omp-toolkit startup snapshot]` injected by `SessionStart` (Git status, project markers, cached index stats, top project memories, nested `AGENTS.md`) before issuing redundant `ls` or `git status` commands.
 
 ## When to reach for each tool
 
