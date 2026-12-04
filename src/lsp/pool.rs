@@ -3,7 +3,7 @@
 //! and shuts down idle instances automatically after their inactivity timeout.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -43,11 +43,50 @@ fn is_idle_expired(last_used: Instant, idle_timeout: Option<Duration>, now: Inst
 #[derive(Default)]
 pub struct LspPool {
     clients: Mutex<HashMap<PoolKey, PooledClient>>,
+    warming: Mutex<HashSet<PoolKey>>,
 }
 
 impl LspPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return true if a live warm client already exists for `server`.
+    pub async fn is_warm(&self, server: &ResolvedServer) -> bool {
+        let key = PoolKey {
+            server_name: server.def.name.clone(),
+            workspace_root: server.workspace_root.clone(),
+        };
+        let guard = self.clients.lock().await;
+        guard
+            .get(&key)
+            .is_some_and(|entry| !entry.client.is_dead())
+    }
+
+    /// Atomically claim a background pre-warm slot for `server`.
+    /// Returns `false` if already warm or if another pre-warm task is already in flight.
+    pub async fn try_begin_prewarm(&self, server: &ResolvedServer) -> bool {
+        let key = PoolKey {
+            server_name: server.def.name.clone(),
+            workspace_root: server.workspace_root.clone(),
+        };
+        {
+            let guard = self.clients.lock().await;
+            if guard.get(&key).is_some_and(|entry| !entry.client.is_dead()) {
+                return false;
+            }
+        }
+        let mut warming = self.warming.lock().await;
+        warming.insert(key)
+    }
+
+    /// Release the background pre-warm slot for `server`.
+    pub async fn end_prewarm(&self, server: &ResolvedServer) {
+        let key = PoolKey {
+            server_name: server.def.name.clone(),
+            workspace_root: server.workspace_root.clone(),
+        };
+        self.warming.lock().await.remove(&key);
     }
 
     /// Return a live persistent client for `(server, workspace_root)`, starting it if needed.

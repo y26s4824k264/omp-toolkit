@@ -375,8 +375,10 @@ enum Command {
     },
     /// List supported built-in AST languages.
     Languages,
-    /// Native Antigravity `SessionStart` hook emitting a compact <=1500B workspace snapshot JSON.
+    /// Native Antigravity `SessionStart` hook emitting a compact <=2400B workspace snapshot JSON.
     SessionStart,
+    /// Native Antigravity `PreInvocation` hook auto-recalling prompt-relevant memories once per prompt.
+    PreInvocation,
     /// Detect, configure, preview, or remove integrations for supported AI coding clients.
     Setup {
         /// Client(s) to configure: `auto`, `list`, `antigravity`, `antigravity-mcp`,
@@ -419,6 +421,11 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()));
         return Ok(());
     }
+    if matches!(cli.command, Command::PreInvocation) {
+        let resp = session_start::run_pre_invocation_hook(cli.root).await;
+        println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()));
+        return Ok(());
+    }
 
     let root = match cli.root {
         Some(r) => r,
@@ -426,7 +433,7 @@ async fn main() -> Result<()> {
     };
 
     match cli.command {
-        Command::SessionStart => unreachable!(),
+        Command::SessionStart | Command::PreInvocation => unreachable!(),
         Command::Mcp => mcp::serve_stdio().await,
         Command::Languages => {
             println!("{}", code_ast::supported_languages());
@@ -650,6 +657,7 @@ async fn main() -> Result<()> {
                 max_replacements: None,
                 max_files: None,
                 apply: Some(apply),
+                diagnostics: None,
             })
             .await?;
             println!("{}", serde_json::to_string_pretty(&val)?);
@@ -699,6 +707,7 @@ async fn main() -> Result<()> {
                     diff: if diff { Some(true) } else { None },
                     verify,
                     verify_timeout_sec: verify_timeout,
+                    diagnostics: None,
                 },
             )
             .await;

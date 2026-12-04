@@ -7,23 +7,26 @@
 //! startup is never blocked.
 
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::Read,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
 use tokio::{process::Command, time::timeout};
 
-use crate::{memory, output_budget::slice_utf8, repo_index};
+use crate::{memory, output_budget::slice_utf8, read_ledger::short_blake3, repo_index};
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
 const STDIN_TIMEOUT_MS: u64 = 1_500;
 const GIT_TIMEOUT_MS: u64 = 800;
 const MAX_SNAPSHOT_BYTES: usize = 2_400;
+const MAX_PRE_INVOCATION_BYTES: usize = 700;
+const MAX_PRE_INVOCATION_SEEN_ENTRIES: usize = 64;
 const NESTED_AGENTS_TIMEOUT_MS: u64 = 200;
 const ANTIGRAVITY_RULE_MAX_BYTES: u64 = 24_000;
 
@@ -51,8 +54,21 @@ const IGNORED_DIRS: &[&str] = &[
     ".ruff_cache",
     ".gradle",
     ".idea",
+    ".vscode",
+    ".cocoindex_code",
+    ".migration-runtime",
+    ".air",
+    ".direnv",
+    ".terraform",
+    ".parcel-cache",
+    ".eslintcache",
+    ".vite",
+    ".pnpm-store",
+    ".yarn",
     "vendor",
 ];
+
+const IGNORED_LAYOUT_FILES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
 
 const PROJECT_MARKERS: &[&str] = &[
     "Cargo.toml",
@@ -101,6 +117,145 @@ const HARDENED_GIT_ARGS: &[&str] = &[
 pub async fn run_hook(cli_root: Option<PathBuf>) -> Value {
     let raw = read_stdin_bounded(Duration::from_millis(STDIN_TIMEOUT_MS));
     build_hook_response_from_json(&raw, cli_root.as_deref()).await
+}
+
+/// Entry point invoked by `omp-toolkit pre-invocation`.
+/// Auto-recalls prompt-relevant project/global memories at most once per unique
+/// `(conversationId, lastUserInput)` so tool loops within a turn never repeat or bust cache.
+pub async fn run_pre_invocation_hook(cli_root: Option<PathBuf>) -> Value {
+    let raw = read_stdin_bounded(Duration::from_millis(STDIN_TIMEOUT_MS));
+    build_pre_invocation_response_from_json(&raw, cli_root.as_deref())
+}
+
+/// Pure testable entry point for `PreInvocation` from raw stdin JSON + optional `--root` fallback.
+pub fn build_pre_invocation_response_from_json(raw_stdin: &str, cli_root: Option<&Path>) -> Value {
+    let payload: Value = if raw_stdin.trim().is_empty() {
+        return json!({});
+    } else {
+        match serde_json::from_str::<Value>(raw_stdin.trim()) {
+            Ok(v) if v.is_object() => v,
+            _ => return json!({}),
+        }
+    };
+
+    let Some(workspace) = resolve_workspace(&payload, cli_root) else {
+        return json!({});
+    };
+    if is_home_or_fs_root(&workspace) {
+        return json!({});
+    }
+
+    let prompt = payload
+        .get("lastUserInput")
+        .or_else(|| payload.get("last_user_input"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if prompt.chars().count() < 2 {
+        return json!({});
+    }
+
+    let conv_id = payload
+        .get("conversationId")
+        .or_else(|| payload.get("conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    let prompt_hash = short_blake3(format!("{conv_id}\0{prompt}").as_bytes());
+    if already_seen_prompt(conv_id, &prompt_hash) {
+        return json!({});
+    }
+
+    let briefs = memory::recall_for_prompt(&workspace, prompt, 3);
+    if briefs.is_empty() {
+        return json!({});
+    }
+
+    let mut lines = vec!["[omp-toolkit auto-memory] Relevant project memories for this prompt:".to_owned()];
+    for b in briefs {
+        let stale_tag = if b.stale { " [stale]" } else { "" };
+        if b.snippet.is_empty() {
+            lines.push(format!("  - [{}] {}{}", b.kind, b.title, stale_tag));
+        } else {
+            lines.push(format!(
+                "  - [{}] {}{}: {}",
+                b.kind, b.title, stale_tag, b.snippet
+            ));
+        }
+    }
+    let msg = fit_to_bytes(
+        &lines.join("\n"),
+        MAX_PRE_INVOCATION_BYTES,
+        "... [auto-memory capped]",
+    );
+    json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": msg
+                }
+            }
+        ]
+    })
+}
+
+fn pre_invocation_state_path() -> Option<PathBuf> {
+    if let Ok(custom) = env::var("OMP_HOOK_STATE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("pre_invocation_seen.json"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let base = env::var_os("LOCALAPPDATA")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let base = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+    base.map(|dir| dir.join("omp-toolkit").join("pre_invocation_seen.json"))
+}
+
+/// Returns `true` if `(conv_id, prompt_hash)` was already processed; otherwise records it.
+fn already_seen_prompt(conv_id: &str, prompt_hash: &str) -> bool {
+    let Some(path) = pre_invocation_state_path() else {
+        return false;
+    };
+    let mut entries: BTreeMap<String, (String, u64)> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    if entries
+        .get(conv_id)
+        .is_some_and(|(hash, _)| hash == prompt_hash)
+    {
+        return true;
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    entries.insert(conv_id.to_owned(), (prompt_hash.to_owned(), now));
+    if entries.len() > MAX_PRE_INVOCATION_SEEN_ENTRIES {
+        let mut by_age: Vec<(String, u64)> = entries.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let remove_n = entries.len() - MAX_PRE_INVOCATION_SEEN_ENTRIES;
+        for (k, _) in by_age.into_iter().take(remove_n) {
+            entries.remove(&k);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(serialized) = serde_json::to_string(&entries) {
+        let _ = fs::write(&path, serialized);
+    }
+    false
 }
 
 /// Pure testable entry point from raw stdin JSON + optional CLI `--root` fallback.
@@ -518,6 +673,9 @@ fn collect_two_level_layout(workspace_dir: &Path) -> Option<String> {
             }
             dirs.push((name, entry.path()));
         } else if ft.is_file() {
+            if IGNORED_LAYOUT_FILES.contains(&name.as_str()) {
+                continue;
+            }
             files.push(name);
         }
     }
@@ -548,6 +706,9 @@ fn collect_two_level_layout(workspace_dir: &Path) -> Option<String> {
                     }
                     children.push(format!("{sub_name}/"));
                 } else {
+                    if IGNORED_LAYOUT_FILES.contains(&sub_name.as_str()) {
+                        continue;
+                    }
                     children.push(sub_name);
                 }
             }
@@ -781,5 +942,102 @@ mod tests {
         assert!(snap.contains("packages/core/AGENTS.md"), "{snap}");
         assert!(!snap.contains("node_modules"), "{snap}");
         assert!(snap.len() <= MAX_SNAPSHOT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn layout_ignores_cache_and_runtime_noise_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(ws.join(".agents/skills")).unwrap();
+        fs::create_dir_all(ws.join(".cocoindex_code/db")).unwrap();
+        fs::create_dir_all(ws.join(".migration-runtime/run1")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join(".DS_Store"), "junk").unwrap();
+        fs::write(ws.join("src/.DS_Store"), "junk").unwrap();
+        fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(ws.join("Makefile"), "all:\n").unwrap();
+
+        let snap = build_workspace_snapshot(&ws).await.expect("snapshot");
+        assert!(snap.contains(".agents/"), "{snap}");
+        assert!(snap.contains("src/"), "{snap}");
+        assert!(!snap.contains(".DS_Store"), "{snap}");
+        assert!(!snap.contains(".cocoindex_code"), "{snap}");
+        assert!(!snap.contains(".migration-runtime"), "{snap}");
+    }
+
+    #[test]
+    fn pre_invocation_recalls_once_per_prompt_and_dedups_within_turn() {
+        let _guard = crate::memory::MEMORY_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/billing.rs"), "pub fn calc_tax() {}\n").unwrap();
+        let ws = ws.canonicalize().unwrap();
+
+        let mem_db = tmp.path().join("mem.sqlite");
+        let state_dir = tmp.path().join("hook_state");
+        unsafe {
+            env::set_var("OMP_MEMORY_DB", &mem_db);
+            env::set_var("OMP_HOOK_STATE_DIR", &state_dir);
+        }
+
+        memory::execute(memory::MemoryInput {
+            action: "retain".into(),
+            root: Some(ws.clone()),
+            scope: Some("project".into()),
+            title: Some("Billing Tax Invariant".into()),
+            content: Some("calc_tax must round currency half-up.".into()),
+            kind: Some("architecture".into()),
+            files: Some(vec!["src/billing.rs".into()]),
+            importance: Some(0.95),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let p1 = json!({
+            "conversationId": "conv-1",
+            "workspacePaths": [ws],
+            "lastUserInput": "Check billing tax rounding logic"
+        })
+        .to_string();
+
+        // 1st invocation for this prompt recalls memory automatically.
+        let r1 = build_pre_invocation_response_from_json(&p1, None);
+        let msg = r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("auto-memory injected");
+        assert!(msg.contains("[omp-toolkit auto-memory]"), "{msg}");
+        assert!(msg.contains("Billing Tax Invariant"), "{msg}");
+        assert!(msg.len() <= MAX_PRE_INVOCATION_BYTES);
+
+        // 2nd invocation inside the same turn (identical prompt) dedups to `{}`.
+        let r2 = build_pre_invocation_response_from_json(&p1, None);
+        assert_eq!(r2, json!({}));
+
+        // New unrelated user message returns `{}`.
+        let p2 = json!({
+            "conversationId": "conv-1",
+            "workspacePaths": [ws],
+            "lastUserInput": "好的继续"
+        })
+        .to_string();
+        assert_eq!(build_pre_invocation_response_from_json(&p2, None), json!({}));
+
+        // New matching user message in the same conversation recalls again.
+        let p3 = json!({
+            "conversationId": "conv-1",
+            "workspacePaths": [ws],
+            "lastUserInput": "Fix billing tax rounding edge case"
+        })
+        .to_string();
+        let r3 = build_pre_invocation_response_from_json(&p3, None);
+        assert!(r3["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .is_some_and(|s| s.contains("Billing Tax Invariant")));
+
+        unsafe {
+            env::remove_var("OMP_MEMORY_DB");
+            env::remove_var("OMP_HOOK_STATE_DIR");
+        }
     }
 }

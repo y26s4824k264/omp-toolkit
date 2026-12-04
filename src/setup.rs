@@ -1361,14 +1361,22 @@ fn build_antigravity_mcp_entry(binary: &Path, path_env: Option<String>) -> Value
 }
 
 fn build_antigravity_hooks(binary: &Path) -> Value {
-    let cmd = format!("\"{}\" session-start", binary.to_string_lossy());
+    let session_cmd = format!("\"{}\" session-start", binary.to_string_lossy());
+    let pre_inv_cmd = format!("\"{}\" pre-invocation", binary.to_string_lossy());
     json!({
         "omp-toolkit-snapshot": {
             "SessionStart": [
                 {
                     "type": "command",
-                    "command": cmd,
+                    "command": session_cmd,
                     "timeout": 5
+                }
+            ],
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": pre_inv_cmd,
+                    "timeout": 3
                 }
             ]
         }
@@ -1403,11 +1411,11 @@ Use `omp` MCP tools (`root` = absolute project/worktree path, `file` = project-r
   - Use `smart_read` for multi-range/tail selectors (`1-40,120-160,-20`), `[path#TAG]` hashline anchors, in-process JSON/JSONL `jaq` queries (`json_query`), read-only SQLite schemas/`SELECT`, `.zip`/`.tar`/`.tar.gz` members, PDF-to-Markdown, and `.ipynb` cells.
   - All three share the session **ReadLedger** (returns compact `UNCHANGED` capsules or delta diffs on repeats; pass `force: true` only if earlier output was compacted).
 - **Repo-wide structural search & refactors**: use `ast_grep` and `ast_edit` (preview unified diff with `apply: false` before `apply: true`).
-- **Multi-file / multi-hunk / anchored edits (`batch_edit`)**: use `batch_edit` (`mode: "hunks"` default, or `omp-edit` `hashline`/`apply_patch`/`patch`/`replace`/`sloppy` via `payload`, with `auto-generated-guard` enabled by default and optional inline `verify`). Omit `start_line`/`end_line` for unique blocks; use `best_effort: true` for `>=3` files and `dry_run: true` to preview.
-- **IDE semantics & cross-file renames (`lsp`)**: use `lsp` (`diagnostics`, `definition`, `references`, `hover`, `implementation`, `workspace_symbols`, `code_actions`, `reload`, and `rename`/`rename_file` with `apply: false` preview first).
+- **Multi-file / multi-hunk / anchored edits (`batch_edit`)**: use `batch_edit` (`mode: "hunks"` default, or `omp-edit` `hashline`/`apply_patch`/`patch`/`replace`/`sloppy` via `payload`, with `auto-generated-guard`, automatic post-edit `lsp_diagnostics` enabled by default, and optional inline `verify`). Omit `start_line`/`end_line` for unique blocks; use `best_effort: true` for `>=3` files and `dry_run: true` to preview.
+- **IDE semantics & autonomous LSP (`lsp`)**: `smart_read`/`code_summary` silently pre-warm matching local language servers in the background, and `batch_edit`/`ast_edit` automatically return warm `lsp_diagnostics` after writes (pass `diagnostics: false` to skip). If you edit source code via native `edit_file`/`write_file`, automatically run `lsp(action="diagnostics")` on modified files before finishing. Also use `lsp` for `definition`, `references`, `hover`, `implementation`, `workspace_symbols`, `code_actions`, `reload`, and `rename`/`rename_file` (`apply: false` preview first).
 - **Persistent & batch shell (`shell`)**: stateful sessions (`cd`/env), concurrent batch `commands` (up to 12 in-process `rg`/`fd`/`jq`/`sed`/`grep`/`awk`/`perl`/`git`), auto-minimizer, and AST destructive-command guard.
 - **Stateful Code Mode (`eval`)**: Python 3 / JS REPL with persistent variables and `omp.*` helpers (`repo_index`, `smart_read`, `memory`, `web_read`, `outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, `git_conflicts`).
-- **Cross-session project memory (`memory`)**: `retain` architecture/convention/pitfall notes with attached `files` (`blake3` staleness checked on `recall` and surfaced by `SessionStart`).
+- **Autonomous cross-session memory (`memory`)**: `SessionStart` injects top project memories and `PreInvocation` automatically recalls prompt-relevant memories once per user message. **Without waiting to be asked**, call `memory(action="retain", root=..., title=..., kind=..., content=..., files=[...])` before finishing whenever you solve a non-obvious bug/pitfall, confirm a key architectural invariant or build/test command, or learn a durable user preference/correction. When an injected memory is marked `[stale]` and you inspect its files, update it via `memory(action="edit")` (or `forget` if obsolete).
 - **On-demand specialized tools**: `web_read` (clean Markdown web/arXiv/PDF docs), `debug` (live DAP), `minimize_output`, and `git_conflicts`.
 - **Fallback without MCP**: run the local `omp-toolkit` CLI (`index|read|summary|outline|ast-grep|ast-edit|batch-edit|lsp|shell|eval|memory|web|minimize|conflicts`).
 
@@ -1782,6 +1790,11 @@ mod tests {
             .expect("SessionStart hook command");
         assert!(hook_cmd.contains(&bin_str), "{hook_cmd}");
         assert!(hook_cmd.contains("session-start"), "{hook_cmd}");
+        let pre_inv_cmd = hooks["omp-toolkit-snapshot"]["PreInvocation"][0]["command"]
+            .as_str()
+            .expect("PreInvocation hook command");
+        assert!(pre_inv_cmd.contains(&bin_str), "{pre_inv_cmd}");
+        assert!(pre_inv_cmd.contains("pre-invocation"), "{pre_inv_cmd}");
         let rules_path = plugin_dir.join("rules/AGENTS.md");
         assert!(rules_path.is_file());
         let rules_md = fs::read_to_string(&rules_path)?;

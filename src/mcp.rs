@@ -104,6 +104,13 @@ impl OmpMcpServer {
         annotations(read_only_hint = true)
     )]
     async fn smart_read(&self, Parameters(input): Parameters<SmartReadInput>) -> CallToolResult {
+        if let Some(ref file) = input.file {
+            lsp::spawn_prewarm_for_file(
+                Arc::clone(&self.lsp_pool),
+                input.root.clone(),
+                file.clone(),
+            );
+        }
         let ledger = Arc::clone(&self.read_ledger);
         let store = Arc::clone(&self.edit_store);
         let res = tokio::task::spawn_blocking(move || {
@@ -120,6 +127,11 @@ impl OmpMcpServer {
         annotations(read_only_hint = true)
     )]
     async fn code_summary(&self, Parameters(input): Parameters<SummaryInput>) -> CallToolResult {
+        lsp::spawn_prewarm_for_file(
+            Arc::clone(&self.lsp_pool),
+            input.root.clone(),
+            input.file.clone(),
+        );
         let ledger = Arc::clone(&self.read_ledger);
         let store = Arc::clone(&self.edit_store);
         let res = tokio::task::spawn_blocking(move || {
@@ -161,7 +173,8 @@ impl OmpMcpServer {
         json_result_budgeted(
             "ast_edit",
             DEFAULT_INLINE_MAX_BYTES,
-            code_ast::ast_edit_with_ledger(input, Some(&self.read_ledger)).await,
+            code_ast::ast_edit_with_state(input, Some(&self.read_ledger), Some(&self.lsp_pool))
+                .await,
         )
     }
 
@@ -172,11 +185,12 @@ impl OmpMcpServer {
         json_result_budgeted(
             "batch_edit",
             DEFAULT_INLINE_MAX_BYTES,
-            batch_edit::execute_with_state(
+            batch_edit::execute_with_full_state(
                 &self.shell_pool,
                 input,
                 Some(&self.read_ledger),
                 Some(&self.edit_store),
+                Some(&self.lsp_pool),
             )
             .await,
         )

@@ -38,7 +38,7 @@ A full-power, single-binary Rust extraction of [Oh My Pi](https://github.com/can
 
 | Software | One-Click Command | Integration Method |
 | --- | --- | --- |
-| **Google Antigravity (AGY)** | `./install.sh --client antigravity` | Self-sufficient native toggleable plugin at `~/.gemini/config/plugins/omp-toolkit/` (`plugin.json` + 7-tool eager / 8-tool lazy `mcp_config.json` + native `SessionStart` `hooks.json` + `rules/AGENTS.md` + `SKILL.md`) |
+| **Google Antigravity (AGY)** | `./install.sh --client antigravity` | Self-sufficient native toggleable plugin at `~/.gemini/config/plugins/omp-toolkit/` (`plugin.json` + 7-tool eager / 8-tool lazy `mcp_config.json` + native `SessionStart` & `PreInvocation` auto-memory `hooks.json` + `rules/AGENTS.md` + `SKILL.md`) |
 | **Antigravity (MCP only)** | `./install.sh --client antigravity-mcp` | Global `~/.gemini/config/mcp_config.json` |
 | **WorkBuddy (Tencent)** | `./install.sh --client workbuddy` | `~/.workbuddy-ai/mcp.json` (or shared `~/.codebuddy/.mcp.json`) with `type: stdio`; also `--print workbuddy` for UI Connectors |
 | **CodeBuddy (Tencent)** | `./install.sh --client codebuddy` | `~/.codebuddy/.mcp.json` (`mcpServers.omp`, `type: stdio`) |

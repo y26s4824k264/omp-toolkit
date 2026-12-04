@@ -234,15 +234,16 @@ async fn dispatch(
         }
         "ast_edit" => {
             let input: AstEditInput = serde_json::from_value(obj)?;
-            code_ast::ast_edit_with_ledger(input, Some(&read_ledger)).await
+            code_ast::ast_edit_with_state(input, Some(&read_ledger), Some(&lsp_pool)).await
         }
         "batch_edit" => {
             let input: BatchEditInput = serde_json::from_value(obj)?;
-            batch_edit::execute_with_state(
+            batch_edit::execute_with_full_state(
                 &shell_pool,
                 input,
                 Some(&read_ledger),
                 Some(&edit_store),
+                Some(&lsp_pool),
             )
             .await
         }

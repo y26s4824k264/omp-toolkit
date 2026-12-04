@@ -6,6 +6,8 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -23,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::{
     diff_util::{preserve_line_endings, unified_diff, write_atomic},
+    lsp::{self, pool::LspPool},
     path_guard::{
         display_relative, read_utf8_file, resolve_creatable_path_in_root, resolve_file_in_root,
         resolve_in_root, resolve_root,
@@ -92,6 +95,9 @@ pub struct BatchEditInput {
     /// Verify timeout in seconds (1..=150, default: 60).
     #[serde(default)]
     pub verify_timeout_sec: Option<u64>,
+    /// Auto-run warm LSP diagnostics after writes (default: true).
+    #[serde(default)]
+    pub diagnostics: Option<bool>,
 }
 
 struct StagedFile {
@@ -122,6 +128,17 @@ pub async fn execute_with_state(
     ledger: Option<&ReadLedger>,
     edit_store: Option<&EditStore>,
 ) -> Result<Value> {
+    execute_with_full_state(shell_pool, input, ledger, edit_store, None).await
+}
+
+/// Full session-aware variant also wired to the persistent `LspPool` for automatic post-edit diagnostics.
+pub async fn execute_with_full_state(
+    shell_pool: &ShellPool,
+    input: BatchEditInput,
+    ledger: Option<&ReadLedger>,
+    edit_store: Option<&EditStore>,
+    lsp_pool: Option<&Arc<LspPool>>,
+) -> Result<Value> {
     let root = resolve_root(&input.root)?;
     let mode_raw = input
         .mode
@@ -133,8 +150,16 @@ pub async fn execute_with_state(
     if let Some(ref mode_name) = mode_raw
         && mode_name != "hunks"
     {
-        return execute_omp_edit_mode(shell_pool, &root, mode_name, input, ledger, edit_store)
-            .await;
+        return execute_omp_edit_mode(
+            shell_pool,
+            &root,
+            mode_name,
+            input,
+            ledger,
+            edit_store,
+            lsp_pool,
+        )
+        .await;
     }
 
     ensure!(
@@ -187,6 +212,7 @@ pub async fn execute_with_state(
     let mut results = Vec::with_capacity(outcomes.len());
     let mut files_changed = 0usize;
     let mut files_failed = 0usize;
+    let mut changed_paths: Vec<PathBuf> = Vec::new();
 
     for outcome in outcomes {
         match outcome {
@@ -210,6 +236,7 @@ pub async fn execute_with_state(
                         })?;
                     }
                     write_atomic(&staged.abs_path, staged.after.as_bytes())?;
+                    changed_paths.push(staged.abs_path.clone());
                     if let Some(ledger) = ledger {
                         ledger.invalidate_path(&staged.abs_path);
                     }
@@ -274,6 +301,17 @@ pub async fn execute_with_state(
         input.verify_timeout_sec,
     )
     .await;
+
+    if !dry_run
+        && input.diagnostics.unwrap_or(true)
+        && !changed_paths.is_empty()
+        && let Some(pool) = lsp_pool
+        && let Some(diag) =
+            lsp::collect_post_edit_diagnostics(pool, &root, &changed_paths, Duration::from_secs(4))
+                .await
+    {
+        payload["lsp_diagnostics"] = diag;
+    }
 
     Ok(payload)
 }
@@ -427,6 +465,7 @@ impl EditWriter for RootGuardedWriter<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_omp_edit_mode(
     shell_pool: &ShellPool,
     root: &Path,
@@ -434,6 +473,7 @@ async fn execute_omp_edit_mode(
     input: BatchEditInput,
     ledger: Option<&ReadLedger>,
     edit_store: Option<&EditStore>,
+    lsp_pool: Option<&Arc<LspPool>>,
 ) -> Result<Value> {
     let edit_mode = EditMode::parse(mode_name).ok_or_else(|| {
         anyhow!(
@@ -488,6 +528,7 @@ async fn execute_omp_edit_mode(
 
     let mut files_changed = 0usize;
     let mut results = Vec::with_capacity(outcome.files.len());
+    let mut changed_paths: Vec<PathBuf> = Vec::new();
     for file in outcome.files {
         let changed = file.op != FileOp::Noop;
         if changed {
@@ -497,6 +538,9 @@ async fn execute_omp_edit_mode(
             .move_to
             .as_ref()
             .map_or_else(|| file.absolute.clone(), Clone::clone);
+        if !dry_run && changed && file.op != FileOp::Delete {
+            changed_paths.push(target_loc.clone());
+        }
         let new_tag = if file.op == FileOp::Delete {
             None
         } else {
@@ -544,6 +588,17 @@ async fn execute_omp_edit_mode(
         input.verify_timeout_sec,
     )
     .await;
+
+    if !dry_run
+        && input.diagnostics.unwrap_or(true)
+        && !changed_paths.is_empty()
+        && let Some(pool) = lsp_pool
+        && let Some(diag) =
+            lsp::collect_post_edit_diagnostics(pool, root, &changed_paths, Duration::from_secs(4))
+                .await
+    {
+        response["lsp_diagnostics"] = diag;
+    }
 
     Ok(response)
 }

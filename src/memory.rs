@@ -724,6 +724,199 @@ pub fn top_project_memories(workspace_dir: &Path, limit: usize) -> Vec<MemoryBri
     out
 }
 
+const PROMPT_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "this", "that", "from", "what", "how", "can", "you", "are",
+    "not", "but", "have", "will", "please", "help", "check", "look", "make", "need", "want",
+    "一下", "什么", "怎么", "可以", "这个", "那个", "帮我", "看看", "现在", "能不能", "不是",
+    "需要", "是否", "一下吧", "怎么弄", "继续", "好的", "可以吗",
+];
+
+/// Fast read-only prompt-aware recall for `PreInvocation` hook.
+/// Never creates `memory.sqlite` if absent and enforces a relevance gate so casual chatter
+/// produces an empty result (`{}`) without injecting noise.
+pub fn recall_for_prompt(workspace_dir: &Path, query: &str, limit: usize) -> Vec<MemoryBrief> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 2 || limit == 0 {
+        return Vec::new();
+    }
+    let Ok(canonical) = workspace_dir.canonicalize() else {
+        return Vec::new();
+    };
+    let Some(conn) = open_ro_existing() else {
+        return Vec::new();
+    };
+
+    let mut informative: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for tok in expand_query_tokens(trimmed) {
+        let lower = tok.to_ascii_lowercase();
+        let char_len = lower.chars().count();
+        if char_len < 2 || PROMPT_STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if seen.insert(lower.clone()) {
+            informative.push(lower);
+        }
+    }
+    if informative.is_empty() {
+        return Vec::new();
+    }
+    // Prefer longer / higher-signal tokens first (keeping CJK bigrams alongside ASCII words).
+    informative.sort_by(|a, b| {
+        let a_prio = if !a.is_ascii() && a.chars().count() == 2 {
+            6
+        } else {
+            a.chars().count()
+        };
+        let b_prio = if !b.is_ascii() && b.chars().count() == 2 {
+            6
+        } else {
+            b.chars().count()
+        };
+        b_prio.cmp(&a_prio).then_with(|| a.cmp(b))
+    });
+    informative.truncate(16);
+
+    let fts_expr = informative
+        .iter()
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    if fts_expr.is_empty() {
+        return Vec::new();
+    }
+
+    let banks = [project_bank(&canonical), "global".to_owned()];
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT m.id, m.bank, m.title, m.content, m.kind, m.tags, m.file_hashes_json,
+                m.importance, m.updated_at, memories_fts.split_tokens, bm25(memories_fts)
+         FROM memories_fts
+         JOIN memories m ON m.id = memories_fts.mem_id
+         WHERE memories_fts MATCH ?1
+         ORDER BY bm25(memories_fts)
+         LIMIT 40",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![&fts_expr], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, f64>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, f64>(10).unwrap_or(0.0),
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let now = now_epoch_secs();
+    let q_lower = trimmed.to_ascii_lowercase();
+    let mut scored: Vec<(f64, i64, MemoryBrief)> = Vec::new();
+
+    for row in rows.flatten() {
+        let (
+            id,
+            bank,
+            title,
+            content,
+            kind,
+            tags_json,
+            hashes_json,
+            importance,
+            updated_at,
+            split_tokens,
+            bm25,
+        ) = row;
+        if !banks.iter().any(|b| b == &bank) {
+            continue;
+        }
+        let title_lower = title.to_ascii_lowercase();
+        let tags_lower = tags_json.to_ascii_lowercase();
+        let haystack = format!(
+            "{title_lower} {} {tags_lower} {}",
+            content.to_ascii_lowercase(),
+            split_tokens.to_ascii_lowercase()
+        );
+
+        let mut matched_tokens = 0usize;
+        let mut high_signal_title_hit = false;
+        let mut high_signal_body_hit = false;
+        for tok in &informative {
+            if haystack.contains(tok.as_str()) {
+                matched_tokens += 1;
+                let non_ascii = !tok.is_ascii();
+                let chars = tok.chars().count();
+                let strong_tok = (non_ascii && chars >= 2) || chars >= 5;
+                if strong_tok {
+                    high_signal_body_hit = true;
+                    if title_lower.contains(tok.as_str()) || tags_lower.contains(tok.as_str()) {
+                        high_signal_title_hit = true;
+                    }
+                }
+            }
+        }
+
+        let passes_gate = if informative.len() >= 2 {
+            matched_tokens >= 2 || high_signal_title_hit
+        } else {
+            matched_tokens >= 1 && (high_signal_body_hit || informative[0].chars().count() >= 3)
+        };
+        if !passes_gate {
+            continue;
+        }
+
+        let age_days = ((now - updated_at).max(0) as f64) / 86_400.0;
+        let recency = 1.0 / (1.0 + age_days / 30.0);
+        let bm25_pos = (-bm25).clamp(0.1, 30.0);
+        let title_boost = if title_lower.contains(&q_lower) || high_signal_title_hit {
+            1.5
+        } else {
+            1.0
+        };
+        let overlap_boost = 1.0 + (matched_tokens as f64 / informative.len() as f64) * 0.5;
+        let score =
+            bm25_pos * (0.5 + importance) * (0.6 + 0.4 * recency) * title_boost * overlap_boost;
+
+        let hashes: BTreeMap<String, String> =
+            serde_json::from_str(&hashes_json).unwrap_or_default();
+        let (stale_files, missing_files) = check_file_staleness(Some(&canonical), &hashes);
+        let stale = !stale_files.is_empty() || !missing_files.is_empty();
+        let first_line = content.lines().next().unwrap_or("").trim();
+        let snippet = if first_line.len() <= 140 {
+            first_line.to_owned()
+        } else {
+            let cut = first_line.floor_char_boundary(137);
+            format!("{}...", &first_line[..cut])
+        };
+
+        scored.push((
+            score,
+            id,
+            MemoryBrief {
+                id,
+                kind,
+                title,
+                snippet,
+                stale,
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    scored.into_iter().take(limit).map(|(_, _, b)| b).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_memory_row(
     id: i64,
@@ -895,12 +1088,22 @@ fn build_searchable_tokens(title: &str, content: &str, tags: &[String], files: &
             }
         }
     }
+    for bg in extract_cjk_bigrams(&combined) {
+        if set.insert(bg.clone()) {
+            out.push(bg);
+        }
+    }
     out.join(" ")
 }
 
 fn expand_query_tokens(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    for bg in extract_cjk_bigrams(query) {
+        if seen.insert(bg.clone()) {
+            out.push(bg);
+        }
+    }
     for tok in split_identifier_tokens(query) {
         if tok.is_empty() {
             continue;
@@ -914,8 +1117,37 @@ fn expand_query_tokens(query: &str) -> Vec<String> {
             }
         }
     }
-    out.truncate(24);
+    out.truncate(32);
     out
+}
+
+/// Emit overlapping 2-character bigrams directly from raw text for adjacent CJK characters
+/// so natural Chinese/Japanese sentences without spaces match cleanly in SQLite FTS5.
+fn extract_cjk_bigrams(text: &str) -> Vec<String> {
+    if text.is_ascii() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    for win in chars.windows(2) {
+        if is_cjk(win[0]) && is_cjk(win[1]) {
+            let mut s = String::with_capacity(6);
+            s.push(win[0]);
+            s.push(win[1]);
+            out.push(s);
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
 }
 
 /// Lightweight `mnemopi`-inspired English morphological stem expansion for words >= 4 chars.
@@ -947,11 +1179,11 @@ fn now_epoch_secs() -> i64 {
 }
 
 #[cfg(test)]
+pub(crate) static MEMORY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static MEMORY_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn memory_retain_recall_scoping_staleness_edit_and_forget() -> Result<()> {
@@ -1053,6 +1285,61 @@ mod tests {
             ..Default::default()
         })?;
         assert_eq!(forgot["deleted"], true);
+
+        unsafe {
+            std::env::remove_var("OMP_MEMORY_DB");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recall_for_prompt_filters_noise_and_ranks_relevant_memories() -> Result<()> {
+        let _guard = MEMORY_ENV_LOCK.lock().unwrap();
+        let db_dir = tempfile::tempdir()?;
+        let db_file = db_dir.path().join("prompt_mem.sqlite");
+        let repo = tempfile::tempdir()?;
+        let root = repo.path().canonicalize()?;
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/elevator.rs"), "pub fn detect_rotary_elevator() {}\n")?;
+        unsafe {
+            std::env::set_var("OMP_MEMORY_DB", &db_file);
+        }
+
+        // Before DB exists, recall_for_prompt must return empty and NOT create the DB file.
+        assert!(recall_for_prompt(&root, "rotary elevator", 3).is_empty());
+        assert!(!db_file.exists());
+
+        execute(MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            scope: Some("project".into()),
+            title: Some("旋转电梯识别约定".into()),
+            content: Some("Rotary elevator landing doors require shaft alignment check.".into()),
+            kind: Some("architecture".into()),
+            tags: Some(vec!["elevator".into(), "cad".into()]),
+            files: Some(vec!["src/elevator.rs".into()]),
+            importance: Some(0.95),
+            ..Default::default()
+        })?;
+
+        // Relevant Chinese + English prompts hit cleanly.
+        let zh_hits = recall_for_prompt(&root, "帮我看看旋转电梯的对齐逻辑", 3);
+        assert_eq!(zh_hits.len(), 1);
+        assert_eq!(zh_hits[0].title, "旋转电梯识别约定");
+        assert!(!zh_hits[0].stale);
+
+        let en_hits = recall_for_prompt(&root, "Fix rotary elevator shaft alignment bug", 3);
+        assert_eq!(en_hits.len(), 1);
+
+        // Casual chatter / unrelated prompts return empty.
+        assert!(recall_for_prompt(&root, "好的继续吧", 3).is_empty());
+        assert!(recall_for_prompt(&root, "update readme typo please", 3).is_empty());
+
+        // File modification marks recalled brief as stale.
+        fs::write(root.join("src/elevator.rs"), "pub fn detect_rotary_elevator_v2() {}\n")?;
+        let stale_hits = recall_for_prompt(&root, "rotary elevator", 3);
+        assert_eq!(stale_hits.len(), 1);
+        assert!(stale_hits[0].stale);
 
         unsafe {
             std::env::remove_var("OMP_MEMORY_DB");

@@ -38,7 +38,7 @@
 
 | 软件 | 一键适配命令 | 适配方式与写入位置 |
 | --- | --- | --- |
-| **Google Antigravity（反重力）** | `./install.sh --client antigravity` | 生成自包含、可一键开关的原生插件包 `~/.gemini/config/plugins/omp-toolkit/`（`plugin.json` + 7 个核心高频工具 `eager` / 8 个按需 `lazy` 的 `mcp_config.json` + 原生 `SessionStart` 快照 `hooks.json` + 含 `>150k` 多模态/缓存卫生规则的 `rules/AGENTS.md` + `SKILL.md`） |
+| **Google Antigravity（反重力）** | `./install.sh --client antigravity` | 生成自包含、可一键开关的原生插件包 `~/.gemini/config/plugins/omp-toolkit/`（`plugin.json` + 7 个核心高频工具 `eager` / 8 个按需 `lazy` 的 `mcp_config.json` + 原生 `SessionStart` 启动快照与 `PreInvocation` 自动记忆召回 `hooks.json` + 自主记忆/LSP 与 `>150k` 缓存卫生规则 `rules/AGENTS.md` + `SKILL.md`） |
 | **Antigravity（仅全局 MCP）** | `./install.sh --client antigravity-mcp` | 原子合并到 `~/.gemini/config/mcp_config.json` |
 | **腾讯 WorkBuddy** | `./install.sh --client workbuddy` | 原子合并到 `~/.workbuddy-ai/mcp.json`（或共用 `~/.codebuddy/.mcp.json`，带 `type: stdio`）；也可用 `--print workbuddy` 粘贴到桌面端「连接器 → 自定义连接器」 |
 | **腾讯 CodeBuddy（CLI / IDE）** | `./install.sh --client codebuddy` | 原子合并到 `~/.codebuddy/.mcp.json`（`mcpServers.omp`，带 `type: stdio`） |

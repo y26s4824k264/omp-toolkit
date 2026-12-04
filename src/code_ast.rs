@@ -1,7 +1,7 @@
 //! High-density code reading (`summary` & `outline`) and full-repository
 //! structural AST search & rewrite powered natively by `omp-ast` + `omp-xfs`.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use omp_ast::{
@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use crate::{
     diff_util::{preserve_line_endings, unified_diff, write_atomic},
+    lsp::{self, pool::LspPool},
     path_guard::{display_relative, read_utf8_file, resolve_file_in_root, resolve_in_root, resolve_root},
     read_ledger::ReadLedger,
 };
@@ -147,6 +148,9 @@ pub struct AstEditInput {
     /// When `false` (default), returns unified diff preview without touching disk.
     /// Set `true` to validate syntax and atomically write all modified files.
     pub apply: Option<bool>,
+    /// Auto-run warm LSP diagnostics after applying rewrites (default: true).
+    #[serde(default)]
+    pub diagnostics: Option<bool>,
 }
 
 /// Fold a source file into a compact AST-aware structural summary, or expand a
@@ -573,6 +577,15 @@ pub async fn ast_edit_with_ledger(
     input: AstEditInput,
     ledger: Option<&ReadLedger>,
 ) -> Result<Value> {
+    ast_edit_with_state(input, ledger, None).await
+}
+
+/// Full session-aware AST rewrite also wired to the persistent `LspPool` for automatic post-edit diagnostics.
+pub async fn ast_edit_with_state(
+    input: AstEditInput,
+    ledger: Option<&ReadLedger>,
+    lsp_pool: Option<&Arc<LspPool>>,
+) -> Result<Value> {
     ensure!(!input.rules.is_empty(), "provide at least one rewrite rule");
     for rule in &input.rules {
         ensure!(!rule.pattern.trim().is_empty(), "AST pattern must not be empty");
@@ -681,7 +694,7 @@ pub async fn ast_edit_with_ledger(
         }
     }
 
-    Ok(json!({
+    let mut res = json!({
         "applied": apply,
         "files_searched": edited.report.files_searched,
         "files_changed": staged.len(),
@@ -691,7 +704,21 @@ pub async fn ast_edit_with_ledger(
         "diff": diff,
         "diff_truncated": diff_truncated,
         "warnings": edited.report.warnings,
-    }))
+    });
+
+    if apply && input.diagnostics.unwrap_or(true) && !staged.is_empty()
+        && let Some(pool) = lsp_pool
+    {
+        let changed_paths: Vec<PathBuf> = staged.iter().map(|(p, ..)| p.clone()).collect();
+        if let Some(diag) =
+            lsp::collect_post_edit_diagnostics(pool, &root, &changed_paths, Duration::from_secs(4))
+                .await
+        {
+            res["lsp_diagnostics"] = diag;
+        }
+    }
+
+    Ok(res)
 }
 
 pub fn supported_languages() -> String {
@@ -900,6 +927,7 @@ mod tests {
             max_replacements: None,
             max_files: None,
             apply: Some(false),
+            diagnostics: None,
         })
         .await?;
         assert_eq!(preview["applied"], false);
@@ -924,6 +952,7 @@ mod tests {
             max_replacements: None,
             max_files: None,
             apply: Some(true),
+            diagnostics: None,
         })
         .await?;
         assert_eq!(applied["applied"], true);

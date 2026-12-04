@@ -601,6 +601,22 @@ fn ancestor_dirs(root: &Path, start: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Returns `true` when `def` either needs no root markers (e.g. custom project LSPs)
+/// or at least one of its `root_markers` exists between `file.parent()` and `root`.
+/// Used to prevent auto-LSP pre-warming on isolated scratch files outside real projects.
+pub(crate) fn has_project_marker(root: &Path, file: &Path, def: &ServerDef) -> bool {
+    if def.root_markers.is_empty() {
+        return true;
+    }
+    let start_dir = file
+        .parent()
+        .filter(|p| p.starts_with(root))
+        .unwrap_or(root);
+    let dirs = ancestor_dirs(root, start_dir);
+    dirs.iter()
+        .any(|dir| def.root_markers.iter().any(|m| marker_exists(dir, m)))
+}
+
 fn matches_file(def: &ServerDef, file: &Path) -> bool {
     let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
         return false;

@@ -552,7 +552,63 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
     assert_eq!(applied["applied"], true);
     assert!(fs::read_to_string(root.join("demo.rs"))?.contains("new_fn(d)"));
 
-    // 4. Persistent LSP: warm reuse + external disk edit auto-sync + cross-platform rename preview/apply
+    // 4. Persistent LSP: auto background pre-warm on smart_read + automatic post-edit diagnostics + warm reuse
+    let _ = mcp
+        .call_tool("smart_read", json!({ "root": root, "file": "sample.mock" }))
+        .await?;
+    let mut warmed = false;
+    for _ in 0..40 {
+        let st: Value = serde_json::from_str(
+            &mcp.call_tool("lsp", json!({ "action": "status", "root": root }))
+                .await?,
+        )?;
+        if st["active_connections"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c["name"] == "mock-lsp"))
+        {
+            warmed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(warmed, "smart_read should silently pre-warm matching local LSP in background");
+
+    // batch_edit automatically attaches warm `lsp_diagnostics` after writes (default: true).
+    let broken_edit: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "batch_edit",
+            json!({
+                "root": root,
+                "edits": [{
+                    "path": "sample.mock",
+                    "hunks": [{ "target": "fn alpha() {}", "replacement": "BROKEN fn alpha() {}" }]
+                }]
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(broken_edit["files_changed"], 1);
+    assert_eq!(broken_edit["lsp_diagnostics"]["status"], "issues", "{broken_edit}");
+    assert_eq!(broken_edit["lsp_diagnostics"]["error_count"], 1, "{broken_edit}");
+
+    // Opting out with `diagnostics: false` skips post-edit diagnostics cleanly.
+    let fixed_edit: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "batch_edit",
+            json!({
+                "root": root,
+                "diagnostics": false,
+                "edits": [{
+                    "path": "sample.mock",
+                    "hunks": [{ "target": "BROKEN fn alpha() {}", "replacement": "fn alpha() {}" }]
+                }]
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(fixed_edit["files_changed"], 1);
+    assert!(fixed_edit.get("lsp_diagnostics").is_none(), "{fixed_edit}");
+
     let diag1: Value = serde_json::from_str(
         &mcp.call_tool(
             "lsp",
@@ -573,7 +629,7 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
     )?;
     assert_eq!(diag2["reports"][0]["error_count"], 1);
 
-    // Confirm mock LSP was started ONLY ONCE across multiple tool calls (persistent pool!)
+    // Confirm mock LSP was started ONLY ONCE across pre-warm, auto-diagnostics, and explicit calls!
     let starts = fs::read_to_string(root.join(".mock-lsp-starts"))?;
     assert_eq!(starts.lines().count(), 1, "LSP server must stay warm and reused");
 

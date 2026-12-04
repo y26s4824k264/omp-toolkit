@@ -7,21 +7,24 @@ pub mod install;
 pub mod pool;
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::timeout as tokio_timeout;
 
 use crate::{
     lsp::{
         client::LspClient,
         config::{
-            ResolvedServer, ServerDef, is_vue_file, load_definitions, load_idle_timeout,
-            resolve_vue_ts_companion, select_servers, server_status,
+            ResolvedServer, ServerDef, has_project_marker, is_vue_file, load_definitions,
+            load_idle_timeout, resolve_vue_ts_companion, select_servers, server_status,
         },
         edit::{FileMove, apply_or_preview_workspace_edits, collect_workspace_edits},
         pool::LspPool,
@@ -542,6 +545,223 @@ async fn get_or_start_server(
             .await;
     }
     pool.get_or_start(srv, timeout, idle_timeout).await
+}
+
+fn auto_lsp_disabled() -> bool {
+    std::env::var("OMP_DISABLE_AUTO_LSP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Non-blocking background LSP pre-warm triggered when reading source files (`smart_read` / `code_summary`).
+/// Silently skips non-code files, uninstalled servers, or scratch files without project markers.
+pub fn spawn_prewarm_for_file(pool: Arc<LspPool>, root: PathBuf, file: PathBuf) {
+    if auto_lsp_disabled() {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(canon_root) = resolve_root(&root) else {
+            return;
+        };
+        let Ok(abs) = resolve_file_in_root(&canon_root, &file) else {
+            return;
+        };
+        let Ok(defs) = load_definitions(&canon_root) else {
+            return;
+        };
+        let idle_timeout = load_idle_timeout(&canon_root).ok().flatten();
+        let candidates = select_servers(&defs, &canon_root, Some(&abs), "diagnostics");
+        let Some(srv) = candidates
+            .into_iter()
+            .find(|s| !s.def.is_linter && has_project_marker(&canon_root, &abs, &s.def))
+        else {
+            return;
+        };
+        if !pool.try_begin_prewarm(&srv).await {
+            return;
+        }
+        if let Ok(client) = get_or_start_server(
+            &pool,
+            &defs,
+            &canon_root,
+            &srv,
+            Duration::from_secs(20),
+            idle_timeout,
+        )
+        .await
+        {
+            let _ = client.sync_file(&abs).await;
+        }
+        pool.end_prewarm(&srv).await;
+    });
+}
+
+/// Automatic bounded post-edit diagnostics run after `batch_edit` / `ast_edit` writes.
+/// Returns `None` when auto-LSP is disabled or no changed file matches an installed project LSP.
+pub async fn collect_post_edit_diagnostics(
+    pool: &Arc<LspPool>,
+    root: &Path,
+    changed_files: &[PathBuf],
+    budget: Duration,
+) -> Option<Value> {
+    if auto_lsp_disabled() || changed_files.is_empty() {
+        return None;
+    }
+    let defs = load_definitions(root).ok()?;
+    let idle_timeout = load_idle_timeout(root).ok().flatten();
+
+    let mut unique_files = Vec::new();
+    let mut seen = HashSet::new();
+    for path in changed_files {
+        let abs = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if abs.is_file() && seen.insert(abs.clone()) {
+            unique_files.push(abs);
+            if unique_files.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if unique_files.is_empty() {
+        return None;
+    }
+
+    let deadline = Instant::now() + budget;
+    let mut eligible_files = 0usize;
+    let mut files_checked = 0usize;
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+    let mut total_emitted = 0usize;
+    let mut issue_reports: Vec<Value> = Vec::new();
+    let mut warming_files: Vec<String> = Vec::new();
+
+    for abs in unique_files {
+        let display = display_relative(root, &abs);
+        let candidates: Vec<ResolvedServer> = select_servers(&defs, root, Some(&abs), "diagnostics")
+            .into_iter()
+            .filter(|s| has_project_marker(root, &abs, &s.def))
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        eligible_files += 1;
+
+        let mut selected: Vec<&ResolvedServer> = Vec::new();
+        if is_vue_file(&abs) {
+            selected.extend(candidates.iter().filter(|s| !s.def.is_linter));
+        } else if let Some(primary) = candidates.iter().find(|s| !s.def.is_linter) {
+            selected.push(primary);
+        }
+        selected.extend(candidates.iter().filter(|s| s.def.is_linter));
+
+        let mut file_diags: Vec<Value> = Vec::new();
+        let mut file_errors = 0usize;
+        let mut file_warnings = 0usize;
+        let mut file_timed_out = false;
+        let mut file_checked_any = false;
+
+        for srv in selected {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                file_timed_out = true;
+                break;
+            };
+            if remaining < Duration::from_millis(120) {
+                file_timed_out = true;
+                break;
+            }
+            let fut = async {
+                let client =
+                    get_or_start_server(pool, &defs, root, srv, remaining, idle_timeout).await?;
+                let _ = client.reconcile_open_files().await;
+                let _ = client.sync_file(&abs).await;
+                let _ = client
+                    .wait_for_index(remaining.min(Duration::from_millis(1_200)))
+                    .await;
+                let items = client.diagnostics(&abs, remaining).await?;
+                Ok::<Vec<Value>, anyhow::Error>(items)
+            };
+            match tokio_timeout(remaining, fut).await {
+                Ok(Ok(items)) => {
+                    file_checked_any = true;
+                    for item in items {
+                        let formatted = format_diagnostic(&srv.def.name, &item);
+                        match formatted["severity"].as_str() {
+                            Some("error") => {
+                                file_errors += 1;
+                                if file_diags.len() < 15 && total_emitted < 30 {
+                                    file_diags.push(formatted);
+                                    total_emitted += 1;
+                                }
+                            }
+                            Some("warning") => {
+                                file_warnings += 1;
+                                if file_diags.len() < 15 && total_emitted < 30 {
+                                    file_diags.push(formatted);
+                                    total_emitted += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    file_timed_out = true;
+                }
+            }
+        }
+
+        if file_checked_any {
+            files_checked += 1;
+        }
+        if file_timed_out {
+            warming_files.push(display.clone());
+            spawn_prewarm_for_file(Arc::clone(pool), root.to_path_buf(), abs.clone());
+        }
+        total_errors += file_errors;
+        total_warnings += file_warnings;
+        if !file_diags.is_empty() {
+            issue_reports.push(json!({
+                "file": display,
+                "error_count": file_errors,
+                "warning_count": file_warnings,
+                "diagnostics": file_diags,
+            }));
+        }
+    }
+
+    if eligible_files == 0 {
+        return None;
+    }
+    if total_errors > 0 || total_warnings > 0 {
+        let mut out = json!({
+            "status": "issues",
+            "files_checked": files_checked,
+            "error_count": total_errors,
+            "warning_count": total_warnings,
+            "reports": issue_reports,
+        });
+        if !warming_files.is_empty() {
+            out["warming_files"] = json!(warming_files);
+        }
+        return Some(out);
+    }
+    if !warming_files.is_empty() {
+        return Some(json!({
+            "status": "warming",
+            "files_checked": files_checked,
+            "warming_files": warming_files,
+            "note": "LSP warming in background; next edit or lsp(diagnostics) will include diagnostics.",
+        }));
+    }
+    if files_checked > 0 {
+        return Some(json!({
+            "status": "clean",
+            "files_checked": files_checked,
+            "error_count": 0,
+            "warning_count": 0,
+        }));
+    }
+    None
 }
 
 fn format_diagnostic(server: &str, item: &Value) -> Value {

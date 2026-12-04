@@ -234,6 +234,8 @@ Powered by upstream `omp-web` + pure-Rust `reqwest` (`rustls`) + `pdf-inspector`
 
 ## Utility CLI Subcommands
 
-- `omp-toolkit session-start`: Native Antigravity `SessionStart` hook emitting `<=2400` UTF-8 bytes with Git summary, project markers, cached `repo_index` summary, top `memory` briefs (with `[stale]` badge), nested `AGENTS.md` discovery (depth 1..=4), 2-level layout, and `>24 KB` rule truncation warning. Always exits 0.
+- `omp-toolkit session-start`: Native Antigravity `SessionStart` hook emitting `<=2400` UTF-8 bytes with Git summary, project markers, cached `repo_index` summary, top `memory` briefs (with `[stale]` badge), nested `AGENTS.md` discovery (depth 1..=4), noise-filtered 2-level layout, and `>24 KB` rule truncation warning. Always exits 0.
+- `omp-toolkit pre-invocation`: Native Antigravity `PreInvocation` hook auto-recalling prompt-relevant project/global memories (`<=700B`) at most once per unique `(conversationId, lastUserInput)` so multi-step tool loops never duplicate context or bust prompt cache. Always exits 0.
+- Automatic LSP pre-warm & post-edit diagnostics: `smart_read` and `code_summary` silently pre-warm matching local project language servers in the background, and `batch_edit` / `ast_edit` automatically attach bounded warm `lsp_diagnostics` after writes (`diagnostics: false` or `OMP_DISABLE_AUTO_LSP=1` to opt out).
 - `omp-toolkit setup`: Detect (`--client list`), preview (`--dry-run` / `--print <client>`), configure (`--client antigravity|auto|...`), or cleanly remove (`--remove`) integrations across 17 AI coding clients.
 - `omp-toolkit languages`: List all built-in tree-sitter AST languages.
