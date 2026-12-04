@@ -226,7 +226,7 @@ impl OmpMcpServer {
     }
 
     #[tool(
-        description = "Cross-session SQLite FTS5 project & global knowledge memory (`mnemopi`-inspired) with automatic `blake3` staleness verification on attached source files (`stale_files`). Actions: `retain` (upsert by title), `recall` (BM25 + importance + recency + camelCase/stem/CJK), `list`, `edit`, `forget`, `stats`."
+        description = "Cross-session SQLite FTS5 memory with blake3 file staleness (`stale_files`). Actions: `retain`, `recall`, `list`, `edit`, `forget`, `stats`."
     )]
     async fn memory(&self, Parameters(input): Parameters<MemoryInput>) -> CallToolResult {
         let res = tokio::task::spawn_blocking(move || memory::execute(input))

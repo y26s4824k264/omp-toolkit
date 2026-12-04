@@ -383,10 +383,10 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
         "repo_index",
         "smart_read",
         "code_summary",
-        "ast_grep",
         "batch_edit",
         "lsp",
         "shell",
+        "memory",
     ];
     let eager_schema_bytes: usize = list["tools"]
         .as_array()

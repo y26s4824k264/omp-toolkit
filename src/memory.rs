@@ -36,42 +36,42 @@ const VALID_KINDS: &[&str] = &[
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct MemoryInput {
-    /// Action: `retain`, `recall`, `list`, `edit`, `forget`, or `stats`.
+    /// `retain`, `recall`, `list`, `edit`, `forget`, or `stats`.
     pub action: String,
-    /// Absolute project root directory (used for project bank scoping and file staleness hashing).
+    /// Absolute project root.
     #[serde(default)]
     pub root: Option<PathBuf>,
-    /// Scope: `"project"` (default), `"project_and_global"`, or `"global"`.
+    /// `"project"` (default), `"project_and_global"`, or `"global"`.
     #[serde(default)]
     pub scope: Option<String>,
-    /// Memory ID (required for `edit` and `forget`).
+    /// Memory ID (`edit`/`forget`).
     #[serde(default)]
     pub id: Option<i64>,
-    /// Short unique title within the bank (required for `retain`; upserts in place when matching).
+    /// Short unique title (`retain` upserts by title).
     #[serde(default)]
     pub title: Option<String>,
-    /// Concise factual knowledge note to persist (`retain` / `edit`).
+    /// Concise knowledge note (`retain`/`edit`).
     #[serde(default)]
     pub content: Option<String>,
-    /// Category: `architecture`, `convention`, `pitfall`, `decision`, `workflow`, or `fact` (default).
+    /// `architecture`, `convention`, `pitfall`, `decision`, `workflow`, or `fact`.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Optional tags (e.g. `["auth", "db"]`).
+    /// Tags (e.g. `["auth", "db"]`).
     #[serde(default)]
     pub tags: Option<Vec<String>>,
-    /// Optional single tag filter for `list` / `recall`.
+    /// Single tag filter (`list`/`recall`).
     #[serde(default)]
     pub tag: Option<String>,
-    /// Associated project-relative file paths; their `blake3` hashes are captured so `recall` flags `stale_files` when code changes.
+    /// Related relative file paths tracked via `blake3` for staleness.
     #[serde(default)]
     pub files: Option<Vec<String>>,
-    /// Priority weight in `0.0..=1.0` (default: `0.7`).
+    /// Weight in `0.0..=1.0` (default: `0.7`).
     #[serde(default)]
     pub importance: Option<f64>,
-    /// Natural language or code query for `recall`.
+    /// Query string for `recall`.
     #[serde(default)]
     pub query: Option<String>,
-    /// Maximum notes to return (`recall` / `list`, default: 8).
+    /// Max results (default: 8).
     #[serde(default)]
     pub limit: Option<usize>,
 }
