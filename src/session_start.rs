@@ -12,18 +12,19 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 use tokio::{process::Command, time::timeout};
 
-use crate::output_budget::slice_utf8;
+use crate::{memory, output_budget::slice_utf8, repo_index};
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
 const STDIN_TIMEOUT_MS: u64 = 1_500;
 const GIT_TIMEOUT_MS: u64 = 800;
-const MAX_SNAPSHOT_BYTES: usize = 1_500;
+const MAX_SNAPSHOT_BYTES: usize = 2_400;
+const NESTED_AGENTS_TIMEOUT_MS: u64 = 200;
 const ANTIGRAVITY_RULE_MAX_BYTES: u64 = 24_000;
 
 const IGNORED_DIRS: &[&str] = &[
@@ -292,7 +293,7 @@ fn resolve_workspace(payload: &Value, cli_root: Option<&Path>) -> Option<PathBuf
     Some(chosen)
 }
 
-/// Build a compact startup snapshot (<= 1500 UTF-8 bytes) for `workspace_dir`.
+/// Build a compact startup snapshot (<= 2400 UTF-8 bytes) for `workspace_dir`.
 pub async fn build_workspace_snapshot(workspace_dir: &Path) -> Option<String> {
     if !workspace_dir.is_dir() {
         return None;
@@ -314,6 +315,21 @@ pub async fn build_workspace_snapshot(workspace_dir: &Path) -> Option<String> {
     } else {
         collect_two_level_layout(workspace_dir)
     };
+    let nested_agents = if is_home_root {
+        None
+    } else {
+        collect_nested_agents_md(workspace_dir)
+    };
+    let index_hint = if is_home_root {
+        None
+    } else {
+        repo_index::read_cached_map_hint(workspace_dir, 350)
+    };
+    let memory_summary = if is_home_root {
+        None
+    } else {
+        collect_project_memory_summary(workspace_dir)
+    };
     let rule_notice = if is_home_root {
         None
     } else {
@@ -326,6 +342,15 @@ pub async fn build_workspace_snapshot(workspace_dir: &Path) -> Option<String> {
     }
     if let Some(p) = project_summary {
         body_sections.push(p);
+    }
+    if let Some(idx) = index_hint {
+        body_sections.push(idx);
+    }
+    if let Some(mem) = memory_summary {
+        body_sections.push(mem);
+    }
+    if let Some(ag) = nested_agents {
+        body_sections.push(ag);
     }
     if let Some(l) = layout_summary {
         body_sections.push(l);
@@ -551,6 +576,78 @@ fn collect_two_level_layout(workspace_dir: &Path) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+/// Discover nested `AGENTS.md` files at depth 1..=4 (waiving file-level gitignore while
+/// pruning heavy ignored directories), matching upstream `crates/natives/src/workspace.rs`.
+fn collect_nested_agents_md(workspace_dir: &Path) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_millis(NESTED_AGENTS_TIMEOUT_MS);
+    let mut found: Vec<String> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize, String)> = vec![(workspace_dir.to_path_buf(), 0, String::new())];
+
+    while let Some((dir, depth, rel_prefix)) = stack.pop() {
+        if Instant::now() >= deadline || found.len() >= 12 {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() && depth >= 1 && name == "AGENTS.md" {
+                let rel = if rel_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                found.push(rel);
+                if found.len() >= 12 {
+                    break;
+                }
+            } else if ft.is_dir() && depth < 4 && !name.starts_with('.') && !IGNORED_DIRS.contains(&name.as_str()) {
+                subdirs.push((name, entry.path()));
+            }
+        }
+        subdirs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, path) in subdirs {
+            let next_prefix = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            stack.push((path, depth + 1, next_prefix));
+        }
+    }
+
+    if found.is_empty() {
+        return None;
+    }
+    found.sort();
+    Some(format!("Scoped AGENTS.md: {}", found.join(", ")))
+}
+
+fn collect_project_memory_summary(workspace_dir: &Path) -> Option<String> {
+    let briefs = memory::top_project_memories(workspace_dir, 4);
+    if briefs.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Memory:".to_owned()];
+    for b in briefs {
+        let stale_tag = if b.stale { " [stale]" } else { "" };
+        if b.snippet.is_empty() {
+            lines.push(format!("  - [{}] {}{}", b.kind, b.title, stale_tag));
+        } else {
+            lines.push(format!(
+                "  - [{}] {}{}: {}",
+                b.kind, b.title, stale_tag, b.snippet
+            ));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 fn detect_oversized_rule_notice(workspace_dir: &Path) -> Option<String> {
     let mut candidates: Vec<String> = WORKSPACE_RULE_FILES
         .iter()
@@ -668,5 +765,21 @@ mod tests {
         });
         let resolved = resolve_workspace(&payload, None).unwrap();
         assert_eq!(resolved, ws);
+    }
+
+    #[tokio::test]
+    async fn discovers_nested_agents_md_and_stays_within_snapshot_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(ws.join("packages/core")).unwrap();
+        fs::create_dir_all(ws.join("node_modules/ignored_pkg")).unwrap();
+        fs::write(ws.join("packages/core/AGENTS.md"), "# Core rules\n").unwrap();
+        fs::write(ws.join("node_modules/ignored_pkg/AGENTS.md"), "# Should be pruned\n").unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"mono\"\n").unwrap();
+
+        let snap = build_workspace_snapshot(&ws).await.expect("snapshot");
+        assert!(snap.contains("packages/core/AGENTS.md"), "{snap}");
+        assert!(!snap.contains("node_modules"), "{snap}");
+        assert!(snap.len() <= MAX_SNAPSHOT_BYTES);
     }
 }

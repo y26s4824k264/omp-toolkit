@@ -75,8 +75,10 @@ jobs:
 
       - name: Run tests
         run: |
-          cargo test --locked -p omp-toolkit -p omp-minimizer -p omp-diff -p omp-xfs -p omp-vfs
+          cargo test --locked -p omp-toolkit -p omp-diff -p omp-xfs -p omp-vfs -p omp-iso -p omp-web
+          cargo test --locked -p omp-edit --lib
           cargo test --locked -p omp-ast --no-default-features
+          cargo test --locked -p omp-shell --test minimizer_fixtures
 
       - name: Build release single binary
         run: cargo build --locked --release --bin omp-toolkit

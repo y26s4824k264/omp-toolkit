@@ -25,15 +25,21 @@ struct McpHarness {
 
 impl McpHarness {
     async fn spawn() -> Result<Self> {
+        Self::spawn_with_env(&[]).await
+    }
+
+    async fn spawn_with_env(extra_env: &[(&str, &std::ffi::OsStr)]) -> Result<Self> {
         let bin = env!("CARGO_BIN_EXE_omp-toolkit");
-        let mut child = Command::new(bin)
-            .arg("mcp")
+        let mut cmd = Command::new(bin);
+        cmd.arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .context("spawn omp-toolkit mcp")?;
+            .kill_on_drop(true);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().context("spawn omp-toolkit mcp")?;
         let stdin = child.stdin.take().context("stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("stdout")?);
         let mut harness = Self {
@@ -342,7 +348,7 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
 
     let mut mcp = McpHarness::spawn().await?;
 
-    // 1. Verify exact 11-tool surface
+    // 1. Verify exact 15-tool surface
     let list = mcp.request("tools/list", json!({})).await?;
     let mut names: Vec<&str> = list["tools"]
         .as_array()
@@ -363,9 +369,43 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
             "eval",
             "git_conflicts",
             "lsp",
+            "memory",
             "minimize_output",
+            "repo_index",
             "shell",
+            "smart_read",
+            "web_read",
         ]
+    );
+
+    // Ensure Antigravity's 7 eager tools stay well under its global eager schema byte cap.
+    let eager_names = [
+        "repo_index",
+        "smart_read",
+        "code_summary",
+        "ast_grep",
+        "batch_edit",
+        "lsp",
+        "shell",
+    ];
+    let eager_schema_bytes: usize = list["tools"]
+        .as_array()
+        .context("tools array")?
+        .iter()
+        .filter(|t| eager_names.contains(&t["name"].as_str().unwrap_or("")))
+        .map(|t| {
+            serde_json::to_string(&json!({
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["inputSchema"],
+            }))
+            .map(|s| s.len())
+            .unwrap_or(0)
+        })
+        .sum();
+    assert!(
+        eager_schema_bytes <= 14_500,
+        "7 eager tool schemas exceeded 14500B Antigravity budget: {eager_schema_bytes}B"
     );
 
     // 1b. Persistent shell, Code-Mode eval, and atomic batch_edit over MCP
@@ -694,7 +734,226 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
         .as_str()
         .context("session-start systemMessage")?;
     assert!(snap.contains("[omp-toolkit startup snapshot]"), "{snap}");
-    assert!(snap.len() <= 1_500, "snapshot exceeded 1500 bytes: {}", snap.len());
+    assert!(snap.len() <= 2_400, "snapshot exceeded 2400 bytes: {}", snap.len());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_v21_repo_index_smart_read_ledger_hashline_memory_web_and_eval() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let cache_dir = tempfile::tempdir()?;
+    let index_dir = cache_dir.path().join("idx");
+    let mem_db = cache_dir.path().join("memory.sqlite");
+
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("packages/core"))?;
+    fs::write(root.join("packages/core/AGENTS.md"), "# Core package rules\n")?;
+    let mut lines = Vec::new();
+    for i in 1..=35 {
+        lines.push(format!("pub fn helper_{i}(x: i32) -> i32 {{ x + {i} }}"));
+    }
+    fs::write(
+        root.join("src/engine.rs"),
+        format!(
+            "pub struct OrderPipeline;\nimpl OrderPipeline {{\n    pub fn calculate_discount(total: i32) -> i32 {{ total - 5 }}\n}}\n{}\n",
+            lines.join("\n")
+        ),
+    )?;
+    fs::write(
+        root.join("src/api.rs"),
+        "use crate::engine::OrderPipeline;\npub fn checkout(total: i32) -> i32 { OrderPipeline::calculate_discount(total) }\n",
+    )?;
+    fs::write(
+        root.join("config.json"),
+        r#"{"service":"orders","limits":{"max_items":50,"retries":3}}"#,
+    )?;
+
+    let mut mcp = McpHarness::spawn_with_env(&[
+        ("OMP_INDEX_DIR", index_dir.as_os_str()),
+        ("OMP_MEMORY_DB", mem_db.as_os_str()),
+    ])
+    .await?;
+
+    // 1. repo_index: map, symbols, rank, references
+    let map: Value = serde_json::from_str(
+        &mcp.call_tool("repo_index", json!({ "root": root, "action": "map" }))
+            .await?,
+    )?;
+    assert_eq!(map["total_files"], 4);
+    assert!(map["map"].as_str().unwrap().contains("OrderPipeline"));
+
+    let syms: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "repo_index",
+            json!({ "root": root, "action": "symbols", "query": "calculate discount", "refresh": false }),
+        )
+        .await?,
+    )?;
+    assert_eq!(syms["items"][0]["name"], "calculate_discount");
+
+    let ranked: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "repo_index",
+            json!({ "root": root, "action": "rank", "query": "OrderPipeline calculate_discount helper_1", "refresh": false }),
+        )
+        .await?,
+    )?;
+    assert_eq!(ranked["hits"][0]["file"], "src/engine.rs");
+
+    let refs: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "repo_index",
+            json!({ "root": root, "action": "references", "query": "OrderPipeline", "refresh": false }),
+        )
+        .await?,
+    )?;
+    assert!(refs["references"].as_array().unwrap().iter().any(|r| r["file"] == "src/api.rs"));
+
+    // 2. smart_read + ReadLedger dedup + hashline tag -> batch_edit(mode="hashline") -> delta diff
+    let sr1 = mcp
+        .call_tool("smart_read", json!({ "root": root, "file": "src/engine.rs" }))
+        .await?;
+    assert!(sr1.starts_with("[src/engine.rs#"), "{sr1}");
+    let tag = sr1
+        .lines()
+        .next()
+        .unwrap()
+        .split('#')
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Identical re-read hits UNCHANGED capsule
+    let sr2 = mcp
+        .call_tool("smart_read", json!({ "root": root, "file": "src/engine.rs" }))
+        .await?;
+    assert!(sr2.contains("[UNCHANGED] src/engine.rs"), "{sr2}");
+
+    // force=true bypasses capsule
+    let sr_forced = mcp
+        .call_tool(
+            "smart_read",
+            json!({ "root": root, "file": "src/engine.rs", "force": true }),
+        )
+        .await?;
+    assert!(sr_forced.contains("calculate_discount"), "{sr_forced}");
+
+    // Feed hashline tag directly into batch_edit(mode="hashline")!
+    let hl_payload = format!(
+        "[src/engine.rs#{tag}]\nPUT 3.=3:\n+    pub fn calculate_discount(total: i32) -> i32 {{ total - 10 }}\n"
+    );
+    let hl_edit: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "batch_edit",
+            json!({ "root": root, "mode": "hashline", "payload": hl_payload }),
+        )
+        .await?,
+    )?;
+    assert_eq!(hl_edit["files_changed"], 1);
+    assert!(fs::read_to_string(root.join("src/engine.rs"))?.contains("total - 10"));
+
+    // JSON query via smart_read
+    let jq_out: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "smart_read",
+            json!({ "root": root, "file": "config.json", "json_query": ".limits.max_items" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(jq_out, json!(50));
+
+    // 3. memory retain -> recall -> file edit -> stale_files detection
+    let mem_saved: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "memory",
+            json!({
+                "action": "retain",
+                "root": root,
+                "title": "Order Discount Flow",
+                "content": "checkout delegates to OrderPipeline::calculate_discount",
+                "kind": "architecture",
+                "files": ["src/api.rs"],
+                "importance": 0.95
+            }),
+        )
+        .await?,
+    )?;
+    assert!(mem_saved["id"].as_i64().is_some());
+
+    fs::write(
+        root.join("src/api.rs"),
+        "use crate::engine::OrderPipeline;\npub fn checkout(total: i32) -> i32 { OrderPipeline::calculate_discount(total + 1) }\n",
+    )?;
+    let mem_recalled: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "memory",
+            json!({ "action": "recall", "root": root, "query": "discount checkout" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(mem_recalled["items"][0]["stale_files"][0], "src/api.rs");
+
+    // 4. web_read offline HTML rendering
+    let web_res: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "web_read",
+            json!({
+                "html": "<html><head><title>Doc</title></head><body><main><article><h1>Title</h1><p>Clean reader markdown paragraph.</p></article></main></body></html>"
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(web_res["ok"], true);
+    assert!(web_res["content"].as_str().unwrap().contains("Clean reader markdown"));
+
+    // 5. eval Python bridge calling omp.repo_index & omp.memory
+    let eval_res: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "eval",
+            json!({
+                "root": root,
+                "lang": "py",
+                "code": "m = omp.repo_index('symbols', query='checkout'); n = omp.memory('list'); print(m['count'], n['count'])"
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(eval_res["ok"], true, "{eval_res}");
+    assert!(eval_res["output"].as_str().unwrap_or("").contains("1 1"), "{eval_res}");
+
+    mcp.close().await?;
+
+    // 6. session-start surfaces nested AGENTS.md + cached repo index + project memory!
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_omp-toolkit"))
+        .arg("session-start")
+        .env("OMP_INDEX_DIR", &index_dir)
+        .env("OMP_MEMORY_DB", &mem_db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn session-start")?;
+    if let Some(mut stdin) = hook.stdin.take() {
+        stdin
+            .write_all(json!({ "workspacePaths": [root] }).to_string().as_bytes())
+            .await?;
+        stdin.shutdown().await?;
+    }
+    let hook_out = timeout(Duration::from_secs(10), hook.wait_with_output()).await??;
+    assert!(hook_out.status.success());
+    let hook_json: Value = serde_json::from_slice(&hook_out.stdout)?;
+    let snap = hook_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(snap.contains("packages/core/AGENTS.md"), "{snap}");
+    assert!(snap.contains("Index:"), "{snap}");
+    assert!(snap.contains("Order Discount Flow"), "{snap}");
+    assert!(snap.len() <= 2_400, "len {}", snap.len());
 
     Ok(())
 }

@@ -209,17 +209,16 @@ fn find_adapter_binary(id: &str, command: &str) -> Option<PathBuf> {
         return Some(found);
     }
     #[cfg(target_os = "macos")]
-    if id == "lldb-dap" || command == "lldb-dap" {
-        if let Ok(output) = std::process::Command::new("xcrun")
+    if (id == "lldb-dap" || command == "lldb-dap")
+        && let Ok(output) = std::process::Command::new("xcrun")
             .args(["--find", "lldb-dap"])
             .output()
-            && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let path = PathBuf::from(text);
-            if path.is_file() {
-                return Some(path);
-            }
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let path = PathBuf::from(text);
+        if path.is_file() {
+            return Some(path);
         }
     }
     None

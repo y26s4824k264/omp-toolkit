@@ -1,6 +1,6 @@
 # MCP Tools & CLI Reference
 
-All **11 MCP tools** execute **in-process** inside the single `omp-toolkit` binary (no `/tmp` patch file leaks) and are protected by **universal MCP-layer output budgeting (`<=8.5 KB` serialized UTF-8 bytes by default)**. When a response exceeds the inline cap, the full untruncated payload is written to `~/.cache/omp-toolkit/spills/` (or `%LOCALAPPDATA%\omp-toolkit\spills\` / `$OMP_TOOLKIT_CACHE_DIR/spills`) and a valid JSON/text summary with `spill_path` is returned.
+All **15 MCP tools** execute **in-process** inside the single `omp-toolkit` binary (no `/tmp` patch file leaks) and are protected by **universal MCP-layer output budgeting (`<=8.5 KB` serialized UTF-8 bytes by default)**. When a response exceeds the inline cap, the full untruncated payload is written to `~/.cache/omp-toolkit/spills/` (or `%LOCALAPPDATA%\omp-toolkit\spills\` / `$OMP_TOOLKIT_CACHE_DIR/spills`) and a valid JSON/text summary with `spill_path` is returned.
 
 The CLI exposes matching commands backed by the exact same Rust modules.
 
@@ -24,6 +24,9 @@ Two complementary low-token reading modes in one tool:
 | `min_body_lines` | `u32?` | `4` | Minimum node lines before folding a body. |
 | `min_comment_lines` | `u32?` | `6` | Minimum lines before folding a block comment. |
 | `compact` | `bool?` | `true` | `true` emits compact numbered lines; `false` emits structured JSON. |
+| `force` | `bool?` | `false` | Bypass session ReadLedger cache and emit the full output. |
+| `diff_only` | `bool?` | `true` | Emit a compact unified diff when the file changed since the last read in this session. |
+| `hashline` | `bool?` | `false` | Prepend a `[path#TAG]` snapshot header registered in `EditStore` for `batch_edit(mode="hashline")`. |
 
 **CLI**:
 - `omp-toolkit summary src/code_ast.rs --unfold-until 120`
@@ -69,7 +72,10 @@ Replaces serial single-file text edits with a single atomic multi-file batch sup
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `root` | `string` (abs path) | required | Absolute project root directory. |
-| `edits` | `FileEditSpec[]` | required | 1–50 entries; each provides `path` plus `create` (with optional `overwrite?: bool`) XOR non-empty `hunks: Array<{ target, replacement, start_line?, end_line?, replace_all? }>`. Unique targets drifted within `±50` lines of `start_line`/`end_line` auto-recover. |
+| `mode` | `string?` | `"hunks"` | `"hunks"` (default literal multi-hunk mode) or upstream `omp-edit` modes: `"hashline"`, `"apply_patch"`, `"patch"`, `"replace"`, `"sloppy"`. |
+| `payload` | `string?` | none | Raw edit script or JSON payload when using an `omp-edit` mode (`[path#TAG]\nPUT ...`, `*** Begin Patch`, etc.). |
+| `edits` | `FileEditSpec[]?` | `[]` | 1–50 entries for `"hunks"` mode; each provides `path` plus `create` (with optional `overwrite?: bool`) XOR non-empty `hunks`. Transparently supports `.ipynb` notebooks. |
+| `allow_generated` | `bool?` | `false` | Override the default `auto-generated-guard` that blocks edits to `*.pb.go`, `DO NOT EDIT`, etc. |
 | `dry_run` | `bool?` | `false` | Validate and preview diffs without modifying disk. |
 | `best_effort` | `bool?` | `false` | When `false`, any validation error aborts all writes atomically; when `true`, valid files are written and per-file errors are returned. |
 | `diff` | `bool?` | `dry_run` | Include per-file unified diffs in the response. |
@@ -180,8 +186,54 @@ Uses `omp-xfs` parallel gitignore-aware walking to detect strict column-0 Git co
 
 ---
 
+## 12. `repo_index` — Zero-Embedding Incremental Repository Index
+
+Maintains an external SQLite+FTS5 symbol & import cache under `~/.cache/omp-toolkit/indexes/` (keyed by canonical root, fast-skipping unchanged files via `(mtime, size, blake3)`) with zero embedding models or repo pollution:
+- `map`: centrality-ranked architectural Repo Map (supports `path`, `languages`, `focus_files`, `focus_query`, `max_bytes`).
+- `symbols`: sub-millisecond cross-repo symbol lookup (exact/prefix/camelCase/FTS5, filterable by `kind`, `exported_only`, `path`, `languages`).
+- `rank`: OMP `jfind`-style zero-embedding lexical IDF file & passage window ranking (`query` / `keywords`, contiguous ±3-line snippets tagged with `enclosing_symbol`).
+- `references`: fast static cross-file symbol usages without LSP startup.
+- `refresh` / `status` / `clear`: cache maintenance.
+
+**CLI**: `omp-toolkit index map --root .`, `omp-toolkit index symbols --query "OmpMcpServer"`, `omp-toolkit index rank --query "ReadLedger diff"`
+
+---
+
+## 13. `smart_read` — Multi-Source Selector Reader & Session ReadLedger
+
+Unified reader wired to the shared session `ReadLedger` (returns compact `UNCHANGED` capsules or `UPDATED DIFF` deltas on repeats; `force: true` bypasses) and `EditStore` (`[path#TAG]` hashline snapshots):
+- Multi-range & tail line selectors (`selector: "1-40,120-160,-20"`, `":raw"`).
+- In-process `jaq` JSON / JSONL queries (`json_query`).
+- Read-only SQLite schema & `SELECT` inspection (`sqlite_query`).
+- Cached `.zip` / `.tar` / `.tar.gz` / `.tgz` member listing & reading (`archive_member`).
+- Native `pdf-inspector` PDF-to-Markdown conversion with OCR page reporting (`pages`).
+- Jupyter `.ipynb` clean cell projection.
+- `ledger_action`: `"status"` or `"clear"`.
+
+**CLI**: `omp-toolkit read Cargo.toml --selector "1-20"`, `omp-toolkit read data.json --json-query ".items[0]"`
+
+---
+
+## 14. `memory` — Cross-Session SQLite FTS5 Project & Global Memory
+
+Inspired by upstream `mnemopi`: persists architecture, convention, pitfall, decision, workflow, and fact notes in `~/.cache/omp-toolkit/memory.sqlite` (`OMP_MEMORY_DB` override), with `camelCase`/stem/CJK recall, `project` / `project_and_global` / `global` scopes, and automatic **`blake3` `stale_files`** detection when attached source files change.
+
+**Actions**: `retain`, `recall`, `list`, `edit`, `forget`, `stats`.
+
+**CLI**: `omp-toolkit memory retain --title "..." --content "..." --file src/lib.rs`, `omp-toolkit memory recall --query "..."`
+
+---
+
+## 15. `web_read` — Clean Web, Feed & PDF URL Reader
+
+Powered by upstream `omp-web` + pure-Rust `reqwest` (`rustls`) + `pdf-inspector`: strips navigation/sidebars to clean Markdown or plain text, handles GitHub/arXiv/feeds and PDF URLs automatically, supports offline `html` rendering, and enforces an SSRF private-IP guard (`allow_private: false` by default).
+
+**CLI**: `omp-toolkit web --url "https://example.com/docs"` / `omp-toolkit web --html-file page.html`
+
+---
+
 ## Utility CLI Subcommands
 
-- `omp-toolkit session-start`: Native Antigravity `SessionStart` hook reading the host JSON payload on stdin and emitting `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (`<=1500` UTF-8 bytes with Git summary, project markers, 2-level layout, and `>24 KB` rule truncation warning). Always exits 0.
+- `omp-toolkit session-start`: Native Antigravity `SessionStart` hook emitting `<=2400` UTF-8 bytes with Git summary, project markers, cached `repo_index` summary, top `memory` briefs (with `[stale]` badge), nested `AGENTS.md` discovery (depth 1..=4), 2-level layout, and `>24 KB` rule truncation warning. Always exits 0.
 - `omp-toolkit setup`: Detect (`--client list`), preview (`--dry-run` / `--print <client>`), configure (`--client antigravity|auto|...`), or cleanly remove (`--remove`) integrations across 17 AI coding clients.
 - `omp-toolkit languages`: List all built-in tree-sitter AST languages.

@@ -17,6 +17,11 @@ use omp_ast::{
     summary::{SummaryOptions, SummarySegment, summarize_code},
     vue::parse_sfc_blocks,
 };
+use omp_edit::{
+    Location,
+    store::EditStore,
+    text::{normalize_to_lf, strip_bom},
+};
 use omp_vfs::Fs;
 use omp_xfs::glob::Selector;
 use rmcp::schemars::{self, JsonSchema};
@@ -26,6 +31,7 @@ use serde_json::{Value, json};
 use crate::{
     diff_util::{preserve_line_endings, unified_diff, write_atomic},
     path_guard::{display_relative, read_utf8_file, resolve_file_in_root, resolve_in_root, resolve_root},
+    read_ledger::ReadLedger,
 };
 
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
@@ -34,26 +40,33 @@ const MAX_DIFF_PREVIEW_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SummaryInput {
-    /// Absolute project root directory.
+    /// Absolute project root.
     pub root: PathBuf,
-    /// Project-relative (or in-root) source file path.
+    /// Relative source file path.
     pub file: PathBuf,
-    /// Optional explicit language alias (inferred from extension if omitted).
+    /// Explicit language alias.
     pub lang: Option<String>,
-    /// Optional 1-based line number to expand into its full tree-sitter syntactic block
-    /// (includes Rust outer attributes/doc comments and Python/TS/Java decorators).
-    /// When set, returns that complete block with exact line numbers instead of a folded file summary.
+    /// 1-based line to expand into its full syntactic block.
     pub block_line: Option<u32>,
-    /// Target visible line budget for progressive BFS unfolding (0 = outermost fold only).
+    /// Target visible lines for BFS unfolding (0 = outermost).
     pub unfold_until_lines: Option<u32>,
-    /// Hard ceiling for BFS unfolding visible lines.
+    /// Hard ceiling for visible lines.
     pub unfold_limit_lines: Option<u32>,
-    /// Minimum body lines before folding (default 4).
+    /// Min body lines to fold (default: 4).
     pub min_body_lines: Option<u32>,
-    /// Minimum block comment lines before folding (default 6).
+    /// Min comment lines to fold (default: 6).
     pub min_comment_lines: Option<u32>,
-    /// Render as compact numbered text instead of JSON (default: true for concise token usage).
+    /// Compact text instead of JSON (default: true).
     pub compact: Option<bool>,
+    /// Bypass ReadLedger cache (default: false).
+    #[serde(default)]
+    pub force: Option<bool>,
+    /// Return unified diff on change if smaller (default: true).
+    #[serde(default)]
+    pub diff_only: Option<bool>,
+    /// Stamp `[path#TAG]` hashline header (default: false).
+    #[serde(default)]
+    pub hashline: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -68,31 +81,34 @@ pub struct OutlineInput {
     pub types: Option<Vec<String>>,
     /// Include import declarations (default: false).
     pub include_imports: Option<bool>,
+    /// Bypass the session ReadLedger cache and return the full outline (default: false).
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AstGrepInput {
-    /// Absolute project root directory.
+    /// Absolute project root.
     pub root: PathBuf,
-    /// Optional file or subdirectory inside `root` to scope the search (defaults to `root`).
+    /// Subdirectory/file scope.
     pub path: Option<PathBuf>,
-    /// One or more ast-grep patterns (e.g. `foo($ARG)`, `async fn $NAME($$$ARGS)`).
+    /// Ast-grep patterns (e.g. `foo($ARG)`).
     pub patterns: Vec<String>,
-    /// Optional explicit language alias. Omit to auto-detect per file extension across the repo.
+    /// Explicit language alias.
     pub lang: Option<String>,
-    /// Optional AST node kind selector for fragment patterns (e.g. `pair`, `field_declaration`).
+    /// AST node kind selector.
     pub selector: Option<String>,
-    /// Optional include glob (e.g. `src/**/*.rs`, `*.ts`).
+    /// Include glob.
     pub include: Option<String>,
-    /// Optional exclude globs (e.g. `["*.test.ts", "fixtures"]`).
+    /// Exclude globs.
     pub exclude: Option<Vec<String>>,
-    /// Match strictness: `smart` (default), `cst`, `ast`, `relaxed`, `signature`.
+    /// `smart` (default), `cst`, `ast`, `relaxed`, `signature`.
     pub strictness: Option<String>,
-    /// Include dotfiles/hidden directories (default: false).
+    /// Include hidden dirs (default: false).
     pub hidden: Option<bool>,
-    /// Matches to skip for pagination (default: 0).
+    /// Pagination offset (default: 0).
     pub offset: Option<usize>,
-    /// Page size, 1 to 100 (default: 30).
+    /// Page size 1..=100 (default: 30).
     pub limit: Option<usize>,
 }
 
@@ -136,45 +152,110 @@ pub struct AstEditInput {
 /// Fold a source file into a compact AST-aware structural summary, or expand a
 /// single syntactic block around `block_line` using `omp_ast::block`.
 pub fn code_summary(input: SummaryInput) -> Result<String> {
+    code_summary_with_state(input, None, None)
+}
+
+/// Ledger- and EditStore-aware variant used by the MCP server and `eval` bridge.
+pub fn code_summary_with_state(
+    input: SummaryInput,
+    ledger: Option<&ReadLedger>,
+    edit_store: Option<&EditStore>,
+) -> Result<String> {
     let root = resolve_root(&input.root)?;
     let abs = resolve_file_in_root(&root, &input.file)?;
     let display = display_relative(&root, &abs);
     let code = read_utf8_file(&abs, MAX_READ_BYTES)?;
+    let file_bytes = code.as_bytes().to_vec();
+    let force = input.force.unwrap_or(false);
+    let diff_only = input.diff_only.unwrap_or(true);
+    let stamp_hashline = input.hashline.unwrap_or(false);
+    let compact = input.compact.unwrap_or(true);
 
-    if let Some(target_line) = input.block_line {
-        return render_syntactic_block(
+    let view_key = format!(
+        "summary:block={:?}:unfold={:?}/{:?}:min={:?}/{:?}:compact={compact}:hl={stamp_hashline}:lang={:?}",
+        input.block_line,
+        input.unfold_until_lines,
+        input.unfold_limit_lines,
+        input.min_body_lines,
+        input.min_comment_lines,
+        input.lang
+    );
+
+    let tag_header = if stamp_hashline {
+        let (_, without_bom) = strip_bom(&code);
+        let normalized = normalize_to_lf(without_bom);
+        let tag = if let Some(store) = edit_store {
+            store.record(&Location::Disk(abs.clone()), &normalized, None)
+        } else {
+            omp_edit::store::file_hash(&normalized)
+        };
+        Some(format!("[{display}#{tag}]\n"))
+    } else {
+        None
+    };
+
+    let mut rendered = if let Some(target_line) = input.block_line {
+        render_syntactic_block(
             &display,
             &abs.to_string_lossy(),
             &code,
             input.lang,
             target_line,
-            input.compact.unwrap_or(true),
-        );
-    }
-
-    let summary = summarize_code(SummaryOptions {
-        code,
-        lang: input.lang,
-        path: Some(abs.to_string_lossy().into_owned()),
-        min_body_lines: input.min_body_lines,
-        min_comment_lines: input.min_comment_lines,
-        unfold_until_lines: input.unfold_until_lines.or(Some(120)),
-        unfold_limit_lines: input.unfold_limit_lines.or(Some(240)),
-    })
-    .with_context(|| format!("summarize {display}"))?;
-
-    if input.compact.unwrap_or(true) {
-        Ok(render_compact_summary(&display, &summary.language, summary.parsed, summary.total_lines, &summary.segments))
+            compact,
+        )?
     } else {
-        Ok(serde_json::to_string_pretty(&json!({
-            "path": display,
-            "language": summary.language,
-            "parsed": summary.parsed,
-            "elided": summary.elided,
-            "total_lines": summary.total_lines,
-            "segments": summary.segments,
-        }))?)
+        let summary = summarize_code(SummaryOptions {
+            code,
+            lang: input.lang,
+            path: Some(abs.to_string_lossy().into_owned()),
+            min_body_lines: input.min_body_lines,
+            min_comment_lines: input.min_comment_lines,
+            unfold_until_lines: input.unfold_until_lines.or(Some(120)),
+            unfold_limit_lines: input.unfold_limit_lines.or(Some(240)),
+        })
+        .with_context(|| format!("summarize {display}"))?;
+
+        if compact {
+            render_compact_summary(
+                &display,
+                &summary.language,
+                summary.parsed,
+                summary.total_lines,
+                &summary.segments,
+            )
+        } else {
+            serde_json::to_string_pretty(&json!({
+                "path": display,
+                "language": summary.language,
+                "parsed": summary.parsed,
+                "elided": summary.elided,
+                "total_lines": summary.total_lines,
+                "segments": summary.segments,
+            }))?
+        }
+    };
+
+    if let Some(prefix) = tag_header
+        && compact
+    {
+        rendered = format!("{prefix}{rendered}");
     }
+
+    if let Some(ledger) = ledger {
+        return Ok(ledger
+            .check_and_record_text(
+                &abs,
+                &display,
+                &view_key,
+                &file_bytes,
+                rendered,
+                force,
+                diff_only,
+            )
+            .into_text());
+    }
+
+    Ok(rendered)
 }
 
 fn render_syntactic_block(
@@ -293,10 +374,16 @@ fn render_compact_summary(
 
 /// Extract top-level symbols and members from a source file using tree-sitter.
 pub fn code_outline(input: OutlineInput) -> Result<Value> {
+    code_outline_with_state(input, None)
+}
+
+/// ReadLedger-aware outline extraction.
+pub fn code_outline_with_state(input: OutlineInput, ledger: Option<&ReadLedger>) -> Result<Value> {
     let root = resolve_root(&input.root)?;
     let abs = resolve_file_in_root(&root, &input.file)?;
     let display = display_relative(&root, &abs);
     let source = read_utf8_file(&abs, MAX_READ_BYTES)?;
+    let force = input.force.unwrap_or(false);
     let lang = resolve_language(input.lang.as_deref(), &abs)?;
     if lang != SupportLang::Vue {
         let _grammar = lang.grammar().load()?;
@@ -324,6 +411,10 @@ pub fn code_outline(input: OutlineInput) -> Result<Value> {
     }
 
     let include_imports = input.include_imports.unwrap_or(false);
+    let view_key = format!(
+        "outline:imports={include_imports}:types={:?}:lang={:?}",
+        input.types, input.lang
+    );
     let raw_items = outline::outline(&source, lang);
     let items: Vec<Value> = raw_items
         .into_iter()
@@ -357,6 +448,17 @@ pub fn code_outline(input: OutlineInput) -> Result<Value> {
             })
             .collect();
         out["sections"] = Value::Array(sections);
+    }
+
+    if let Some(ledger) = ledger {
+        return Ok(ledger.check_and_record_json(
+            &abs,
+            &display,
+            &view_key,
+            source.as_bytes(),
+            out,
+            force,
+        ));
     }
     Ok(out)
 }
@@ -463,6 +565,14 @@ pub async fn ast_grep(input: AstGrepInput) -> Result<Value> {
 
 /// Run full-repository parallel AST rewrite (preview unified diff by default, atomic write on `apply: true`).
 pub async fn ast_edit(input: AstEditInput) -> Result<Value> {
+    ast_edit_with_ledger(input, None).await
+}
+
+/// Ledger-aware AST rewrite that invalidates cached views of any modified files.
+pub async fn ast_edit_with_ledger(
+    input: AstEditInput,
+    ledger: Option<&ReadLedger>,
+) -> Result<Value> {
     ensure!(!input.rules.is_empty(), "provide at least one rewrite rule");
     for rule in &input.rules {
         ensure!(!rule.pattern.trim().is_empty(), "AST pattern must not be empty");
@@ -543,6 +653,9 @@ pub async fn ast_edit(input: AstEditInput) -> Result<Value> {
     if apply {
         for (path, _, _, after, _) in &staged {
             write_atomic(path, after.as_bytes())?;
+            if let Some(ledger) = ledger {
+                ledger.invalidate_path(path);
+            }
         }
     }
 
@@ -697,6 +810,9 @@ mod tests {
             min_body_lines: Some(3),
             min_comment_lines: None,
             compact: Some(true),
+            force: None,
+            diff_only: None,
+            hashline: None,
         })?;
         assert!(summary.contains("elided"), "{summary}");
 
@@ -711,6 +827,9 @@ mod tests {
             min_body_lines: None,
             min_comment_lines: None,
             compact: Some(true),
+            force: None,
+            diff_only: None,
+            hashline: None,
         })?;
         assert!(block.contains("L1-L7"), "{block}");
         assert!(block.contains("return oldCall"), "{block}");
@@ -725,6 +844,9 @@ mod tests {
             min_body_lines: None,
             min_comment_lines: None,
             compact: Some(false),
+            force: None,
+            diff_only: None,
+            hashline: None,
         })?;
         let enc_val: Value = serde_json::from_str(&enclosing)?;
         assert_eq!(enc_val["resolution"], "enclosing");
@@ -738,6 +860,7 @@ mod tests {
             lang: None,
             types: Some(vec!["function".into()]),
             include_imports: Some(false),
+            force: None,
         })?;
         assert_eq!(outline["count"], 1);
         assert_eq!(outline["items"][0]["name"], "greet");
@@ -819,6 +942,9 @@ mod tests {
             min_body_lines: Some(3),
             min_comment_lines: None,
             compact: Some(true),
+            force: None,
+            diff_only: None,
+            hashline: None,
         })?;
         assert!(vue_sum.starts_with("# src/Comp.vue (vue,"), "{vue_sum}");
         assert!(!vue_sum.contains("syntax fallback"), "{vue_sum}");
@@ -834,6 +960,9 @@ mod tests {
             min_body_lines: None,
             min_comment_lines: None,
             compact: Some(true),
+            force: None,
+            diff_only: None,
+            hashline: None,
         })?;
         assert!(vue_block.contains("L7-L12"), "{vue_block}");
         assert!(vue_block.contains("return x + y + z;"), "{vue_block}");
@@ -844,6 +973,7 @@ mod tests {
             lang: None,
             types: None,
             include_imports: Some(false),
+            force: None,
         })?;
         assert_eq!(vue_outline["language"], "vue");
         assert_eq!(vue_outline["items"][0]["name"], "load");
@@ -865,6 +995,9 @@ mod tests {
             min_body_lines: None,
             min_comment_lines: None,
             compact: Some(true),
+            force: None,
+            diff_only: None,
+            hashline: None,
         })?;
         assert!(doc_block.contains("L1-L6"), "{doc_block}");
         assert!(doc_block.contains("return a * 2;"), "{doc_block}");

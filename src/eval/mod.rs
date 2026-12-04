@@ -28,8 +28,10 @@ use crate::{
     lsp::pool::LspPool,
     output_budget::{DEFAULT_INLINE_MAX_BYTES, truncate_or_spill},
     path_guard::resolve_root,
+    read_ledger::ReadLedger,
     shell::{ShellPool, diff_git_status, snapshot_git_status},
 };
+use omp_edit::store::EditStore;
 
 const WORKER_PY: &str = include_str!("worker_py.py");
 const WORKER_JS: &str = include_str!("worker_js.mjs");
@@ -204,15 +206,33 @@ fn build_worker_command(lang: EvalLang) -> Result<(String, Command)> {
 pub struct EvalPool {
     lsp_pool: Arc<LspPool>,
     shell_pool: Arc<ShellPool>,
+    read_ledger: Arc<ReadLedger>,
+    edit_store: Arc<EditStore>,
     bridge: Mutex<Option<Arc<EvalBridge>>>,
     workers: Mutex<HashMap<EvalKey, Arc<Mutex<WorkerProcess>>>>,
 }
 
 impl EvalPool {
     pub fn new(lsp_pool: Arc<LspPool>, shell_pool: Arc<ShellPool>) -> Self {
+        Self::new_with_state(
+            lsp_pool,
+            shell_pool,
+            Arc::new(ReadLedger::new()),
+            Arc::new(EditStore::new()),
+        )
+    }
+
+    pub fn new_with_state(
+        lsp_pool: Arc<LspPool>,
+        shell_pool: Arc<ShellPool>,
+        read_ledger: Arc<ReadLedger>,
+        edit_store: Arc<EditStore>,
+    ) -> Self {
         Self {
             lsp_pool,
             shell_pool,
+            read_ledger,
+            edit_store,
             bridge: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
         }
@@ -223,8 +243,15 @@ impl EvalPool {
         if let Some(ref b) = *guard {
             return Ok(Arc::clone(b));
         }
-        let started =
-            Arc::new(EvalBridge::start(Arc::clone(&self.lsp_pool), Arc::clone(&self.shell_pool)).await?);
+        let started = Arc::new(
+            EvalBridge::start(
+                Arc::clone(&self.lsp_pool),
+                Arc::clone(&self.shell_pool),
+                Arc::clone(&self.read_ledger),
+                Arc::clone(&self.edit_store),
+            )
+            .await?,
+        );
         *guard = Some(Arc::clone(&started));
         Ok(started)
     }

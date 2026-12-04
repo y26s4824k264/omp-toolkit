@@ -192,41 +192,41 @@ impl ShellPool {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct BatchShellItem {
-    /// Optional human-readable label for this command in the batch report.
+    /// Optional label.
     pub name: Option<String>,
-    /// Command line to execute in the embedded Bash 5.3 engine.
+    /// Shell command.
     pub command: String,
-    /// Optional relative or in-root working directory override.
+    /// Working directory override.
     pub cwd: Option<PathBuf>,
-    /// Optional per-command timeout in seconds (1..=600).
+    /// Timeout seconds (1..=600).
     pub timeout_sec: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ShellInput {
-    /// Action: `run` (default), `sessions`, `reset`, or `close`.
+    /// `run` (default), `sessions`, `reset`, `close`.
     pub action: Option<String>,
-    /// Absolute project root directory.
+    /// Absolute project root.
     pub root: PathBuf,
-    /// Single command to run in the persistent shell session (preserves `cd`, env vars, functions, aliases).
+    /// Command to run in persistent session.
     pub command: Option<String>,
-    /// Batch mode: run 1..=12 independent commands concurrently with automatic output minimization.
+    /// Batch: 1..=12 concurrent commands.
     pub commands: Option<Vec<BatchShellItem>>,
-    /// Persistent session identifier (default: `"default"`).
+    /// Session ID (default: `"default"`).
     pub session_id: Option<String>,
-    /// Optional working directory (relative to `root` or inside `root`).
+    /// Working directory inside `root`.
     pub cwd: Option<PathBuf>,
-    /// Optional environment variables for this run.
+    /// Extra environment variables.
     pub env: Option<HashMap<String, String>>,
-    /// Timeout in seconds (default: 60, clamped to 1..=600).
+    /// Timeout seconds (1..=600, default: 60).
     pub timeout_sec: Option<u64>,
-    /// Automatically minimize noisy build/test/VCS output via `omp-shell::minimizer` (default: true).
+    /// Auto-minimize output (default: true).
     pub minimize: Option<bool>,
-    /// Maximum inline UTF-8 bytes before spilling full output to disk (default: 8500, clamped 500..=32000).
+    /// Inline byte cap (500..=32000, default: 8500).
     pub max_bytes: Option<usize>,
-    /// Allow destructive commands blocked by the AST safety guard (default: false).
+    /// Allow destructive commands (default: false).
     pub allow_destructive: Option<bool>,
-    /// When true inside a Git repo, report `changed_files` detected before vs. after execution (default: false).
+    /// Report Git `changed_files` (default: false).
     pub track_changes: Option<bool>,
 }
 

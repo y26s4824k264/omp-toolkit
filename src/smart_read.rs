@@ -1,0 +1,1280 @@
+//! Unified multi-source selector reader (`smart_read`):
+//! - Multi-range & tail line selectors (`1-40,120-160,-20`, `100-200:raw`)
+//! - Shared `ReadLedger` deduplication (`UNCHANGED` capsule & `UPDATED DIFF` deltas)
+//! - Shared `omp_edit::EditStore` `[path#TAG]` hashline snapshot output
+//! - In-process JSON / JSONL `jaq` query slicing
+//! - Read-only SQLite schema & `SELECT` inspection
+//! - Cached `.zip` / `.tar` / `.tar.gz` / `.tgz` archive member listing & reading
+//! - Native Rust `pdf-inspector` PDF-to-Markdown conversion with OCR page reporting
+//! - Jupyter `.ipynb` clean cell projection via `omp_edit::notebook`
+
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{BufReader, Read as _},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+    time::UNIX_EPOCH,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use flate2::read::GzDecoder;
+use jaq_core::{
+    Ctx, Exn, Vars, box_iter::box_once, compile::Compiler, data::JustLut,
+    load::{Arena, File as JaqFile, Loader},
+    native,
+};
+use jaq_json::Val;
+use omp_edit::{
+    Location,
+    notebook::notebook_to_editable_text,
+    store::EditStore,
+    text::{normalize_to_lf, strip_bom},
+};
+use parking_lot::Mutex;
+use pdf_inspector::{MarkdownOptions, PdfOptions, process_pdf_mem_with_options};
+use rmcp::schemars::{self, JsonSchema};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tar::Archive as TarArchive;
+use zip::ZipArchive;
+
+use crate::{
+    path_guard::{display_relative, read_utf8_file, resolve_file_in_root, resolve_root},
+    read_ledger::ReadLedger,
+};
+
+const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ARCHIVE_MEMBER_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ARCHIVE_CACHE_ENTRIES: usize = 8;
+const DEFAULT_SQLITE_ROW_LIMIT: usize = 50;
+const MAX_SQLITE_ROW_LIMIT: usize = 500;
+const DEFAULT_TEXT_LINE_LIMIT: usize = 250;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SmartReadInput {
+    /// Absolute project root.
+    pub root: PathBuf,
+    /// Relative file path (omit only for `ledger_action`).
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// Line ranges/tail: `"1-40"`, `"1-20,80-120,-15"`, `"100-200:raw"`.
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// 1-based start line.
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// 1-based inclusive end line.
+    #[serde(default)]
+    pub end_line: Option<usize>,
+    /// Stamp `[path#TAG]` hashline header (default: true).
+    #[serde(default)]
+    pub hashline: Option<bool>,
+    /// `jq` filter for `.json`/`.jsonl`.
+    #[serde(default)]
+    pub json_query: Option<String>,
+    /// Read-only SQL for `.sqlite`/`.db` (omit for schema).
+    #[serde(default)]
+    pub sqlite_query: Option<String>,
+    /// Member path in `.zip`/`.tar`/`.tar.gz` (omit to list).
+    #[serde(default)]
+    pub archive_member: Option<String>,
+    /// 1-based PDF page selector (e.g. `"1-3,7"`).
+    #[serde(default)]
+    pub pages: Option<String>,
+    /// Max rows/items (default: 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Bypass ReadLedger cache (default: false).
+    #[serde(default)]
+    pub force: Option<bool>,
+    /// Return unified diff on change if smaller (default: true).
+    #[serde(default)]
+    pub diff_only: Option<bool>,
+    /// ReadLedger utility: `"status"` or `"clear"`.
+    #[serde(default)]
+    pub ledger_action: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfMarkdownOutput {
+    pub markdown: String,
+    pub title: Option<String>,
+    pub page_count: u32,
+    pub pages_needing_ocr: Vec<u32>,
+    pub has_encoding_issues: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ArchiveEntryInfo {
+    path: String,
+    size: u64,
+    is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedArchiveIndex {
+    identity: String,
+    entries: Vec<ArchiveEntryInfo>,
+}
+
+static ARCHIVE_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedArchiveIndex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Execute a `smart_read` request (run via `spawn_blocking` in async handlers).
+pub fn execute(
+    input: SmartReadInput,
+    ledger: Option<&ReadLedger>,
+    edit_store: Option<&EditStore>,
+) -> Result<String> {
+    if let Some(action) = input.ledger_action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return match action.to_ascii_lowercase().as_str() {
+            "status" => {
+                let stats = ledger.map_or_else(
+                    || json!({ "enabled": false, "tracked_views": 0 }),
+                    ReadLedger::status,
+                );
+                Ok(serde_json::to_string_pretty(&stats)?)
+            }
+            "clear" => {
+                let cleared = ledger.map_or(0, ReadLedger::clear);
+                Ok(serde_json::to_string_pretty(&json!({ "cleared": cleared }))?)
+            }
+            other => bail!("unsupported ledger_action '{other}'; expected 'status' or 'clear'"),
+        };
+    }
+
+    let root = resolve_root(&input.root)?;
+    let rel_file = input
+        .file
+        .as_ref()
+        .context("`file` is required unless `ledger_action` is set")?;
+    let abs = resolve_file_in_root(&root, rel_file)?;
+    let display = display_relative(&root, &abs);
+
+    let ext = abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let lower_name = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let magic = peek_magic(&abs)?;
+
+    // 1. PDF
+    if ext == "pdf" || magic.starts_with(b"%PDF-") {
+        return read_pdf_file(&abs, &display, &input, ledger);
+    }
+
+    // 2. SQLite
+    if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db")
+        || magic.starts_with(b"SQLite format 3\0")
+    {
+        return read_sqlite_file(&abs, &display, &input);
+    }
+
+    // 3. Archives (.zip, .tar, .tar.gz, .tgz)
+    if ext == "zip"
+        || ext == "tar"
+        || ext == "tgz"
+        || lower_name.ends_with(".tar.gz")
+    {
+        return read_archive_file(&abs, &display, &lower_name, &input);
+    }
+
+    // 4. Jupyter Notebook (.ipynb)
+    if ext == "ipynb" {
+        return read_notebook_file(&abs, &display, &input, ledger, edit_store);
+    }
+
+    // 5. Structured JSON / JSONL query
+    if let Some(ref jq_filter) = input.json_query {
+        let raw = read_utf8_file(&abs, MAX_READ_BYTES)?;
+        let limit = input.limit.unwrap_or(100).clamp(1, 1000);
+        let rendered = run_json_query(&display, &raw, jq_filter, limit)?;
+        if let Some(ledger) = ledger {
+            let view_key = format!("smart_read:jq={jq_filter}:limit={limit}");
+            return Ok(ledger
+                .check_and_record_text(
+                    &abs,
+                    &display,
+                    &view_key,
+                    raw.as_bytes(),
+                    rendered,
+                    input.force.unwrap_or(false),
+                    input.diff_only.unwrap_or(true),
+                )
+                .into_text());
+        }
+        return Ok(rendered);
+    }
+
+    // 6. Default text/code file with multi-range selector + hashline + ReadLedger
+    read_text_file(&abs, &display, &input, ledger, edit_store)
+}
+
+fn read_text_file(
+    abs: &Path,
+    display: &str,
+    input: &SmartReadInput,
+    ledger: Option<&ReadLedger>,
+    edit_store: Option<&EditStore>,
+) -> Result<String> {
+    let raw = read_utf8_file(abs, MAX_READ_BYTES)?;
+    let (_, without_bom) = strip_bom(&raw);
+    let normalized = normalize_to_lf(without_bom);
+    let lines: Vec<&str> = if normalized.is_empty() {
+        Vec::new()
+    } else {
+        normalized.split('\n').collect()
+    };
+    let total_lines = lines.len();
+
+    let (ranges, is_raw, capped_notice) = resolve_requested_ranges(
+        input.selector.as_deref(),
+        input.start_line,
+        input.end_line,
+        total_lines,
+    )?;
+    let use_hashline = input.hashline.unwrap_or(true) && !is_raw;
+
+    let mut seen_lines: Vec<u32> = Vec::new();
+    let mut body = String::new();
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
+        if idx > 0 {
+            body.push_str("...\n");
+        }
+        if total_lines == 0 || start > end {
+            continue;
+        }
+        for line_no in start..=end {
+            seen_lines.push(line_no as u32);
+            let line = lines[line_no - 1];
+            if is_raw {
+                body.push_str(line);
+                body.push('\n');
+            } else {
+                let _ = writeln!(body, "{line_no}:{line}");
+            }
+        }
+    }
+
+    let rendered = if use_hashline {
+        let tag = if let Some(store) = edit_store {
+            store.record(&Location::Disk(abs.to_path_buf()), &normalized, Some(&seen_lines))
+        } else {
+            omp_edit::store::file_hash(&normalized)
+        };
+        let mut out = format!("[{display}#{tag}] ({total_lines} lines)\n{body}");
+        if let Some(note) = capped_notice {
+            out.push_str(&note);
+        }
+        out
+    } else {
+        let mut out = body;
+        if let Some(note) = capped_notice {
+            out.push_str(&note);
+        }
+        out
+    };
+
+    if let Some(ledger) = ledger {
+        let view_key = format!(
+            "smart_read:sel={:?}:start={:?}:end={:?}:hl={use_hashline}:raw={is_raw}",
+            input.selector, input.start_line, input.end_line
+        );
+        return Ok(ledger
+            .check_and_record_text(
+                abs,
+                display,
+                &view_key,
+                raw.as_bytes(),
+                rendered,
+                input.force.unwrap_or(false),
+                input.diff_only.unwrap_or(true),
+            )
+            .into_text());
+    }
+    Ok(rendered)
+}
+
+fn read_notebook_file(
+    abs: &Path,
+    display: &str,
+    input: &SmartReadInput,
+    ledger: Option<&ReadLedger>,
+    edit_store: Option<&EditStore>,
+) -> Result<String> {
+    let raw = read_utf8_file(abs, MAX_READ_BYTES)?;
+    let projected = notebook_to_editable_text(&raw, display)
+        .map_err(|e| anyhow!("{e}"))?;
+    let lines: Vec<&str> = if projected.is_empty() {
+        Vec::new()
+    } else {
+        projected.split('\n').collect()
+    };
+    let total_lines = lines.len();
+    let (ranges, is_raw, capped_notice) = resolve_requested_ranges(
+        input.selector.as_deref(),
+        input.start_line,
+        input.end_line,
+        total_lines,
+    )?;
+    let use_hashline = input.hashline.unwrap_or(true) && !is_raw;
+
+    let mut seen_lines = Vec::new();
+    let mut body = String::new();
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
+        if idx > 0 {
+            body.push_str("...\n");
+        }
+        for line_no in start..=end {
+            seen_lines.push(line_no as u32);
+            let line = lines[line_no - 1];
+            if is_raw {
+                body.push_str(line);
+                body.push('\n');
+            } else {
+                let _ = writeln!(body, "{line_no}:{line}");
+            }
+        }
+    }
+
+    let rendered = if use_hashline {
+        let tag = if let Some(store) = edit_store {
+            store.record(&Location::Disk(abs.to_path_buf()), &projected, Some(&seen_lines))
+        } else {
+            omp_edit::store::file_hash(&projected)
+        };
+        let mut out = format!("[{display}#{tag}] (notebook, {total_lines} projected lines)\n{body}");
+        if let Some(note) = capped_notice {
+            out.push_str(&note);
+        }
+        out
+    } else {
+        let mut out = body;
+        if let Some(note) = capped_notice {
+            out.push_str(&note);
+        }
+        out
+    };
+
+    if let Some(ledger) = ledger {
+        let view_key = format!(
+            "smart_read:ipynb:sel={:?}:start={:?}:end={:?}:hl={use_hashline}",
+            input.selector, input.start_line, input.end_line
+        );
+        return Ok(ledger
+            .check_and_record_text(
+                abs,
+                display,
+                &view_key,
+                raw.as_bytes(),
+                rendered,
+                input.force.unwrap_or(false),
+                input.diff_only.unwrap_or(true),
+            )
+            .into_text());
+    }
+    Ok(rendered)
+}
+
+/// Public helper shared with `web_read` for converting PDF bytes to Markdown with optional page slicing.
+pub fn convert_pdf_bytes_to_markdown(
+    bytes: &[u8],
+    pages_selector: Option<&str>,
+) -> Result<PdfMarkdownOutput> {
+    let options = PdfOptions::new().markdown(MarkdownOptions {
+        include_page_numbers: true,
+        ..Default::default()
+    });
+    let converted = process_pdf_mem_with_options(bytes, options)
+        .map_err(|e| anyhow!("PDF conversion failed: {e}"))?;
+    let full_md = match converted.markdown {
+        Some(md) => md,
+        None if !converted.pages_needing_ocr.is_empty() => String::new(),
+        None => bail!("PDF conversion failed: converter returned no Markdown"),
+    };
+    let markdown = if let Some(sel) = pages_selector.map(str::trim).filter(|s| !s.is_empty()) {
+        slice_pdf_pages(&full_md, sel, converted.page_count as usize)?
+    } else {
+        full_md
+    };
+    Ok(PdfMarkdownOutput {
+        markdown,
+        title: converted.title,
+        page_count: converted.page_count,
+        pages_needing_ocr: converted.pages_needing_ocr,
+        has_encoding_issues: converted.has_encoding_issues,
+    })
+}
+
+fn read_pdf_file(
+    abs: &Path,
+    display: &str,
+    input: &SmartReadInput,
+    ledger: Option<&ReadLedger>,
+) -> Result<String> {
+    let meta = fs::metadata(abs).with_context(|| format!("stat {}", abs.display()))?;
+    ensure!(
+        meta.len() <= MAX_PDF_BYTES,
+        "PDF '{}' is {} bytes, exceeding {} byte limit",
+        display,
+        meta.len(),
+        MAX_PDF_BYTES
+    );
+    let bytes = fs::read(abs).with_context(|| format!("read PDF {}", abs.display()))?;
+    let converted = convert_pdf_bytes_to_markdown(&bytes, input.pages.as_deref())?;
+
+    let mut out = format!("# PDF: {display} ({} pages)", converted.page_count);
+    if let Some(ref title) = converted.title {
+        let _ = write!(out, " — {title}");
+    }
+    out.push('\n');
+    if !converted.pages_needing_ocr.is_empty() {
+        let _ = writeln!(out, "Pages needing OCR: {:?}", converted.pages_needing_ocr);
+    }
+    if converted.has_encoding_issues {
+        out.push_str("Warning: PDF text encoding issues detected.\n");
+    }
+    out.push('\n');
+    if let Some(ref sel) = input.selector {
+        let lines: Vec<&str> = converted.markdown.lines().collect();
+        let (ranges, _, _) = resolve_requested_ranges(Some(sel), None, None, lines.len())?;
+        for (start, end) in ranges {
+            for line_no in start..=end {
+                let _ = writeln!(out, "{line_no}:{}", lines[line_no - 1]);
+            }
+        }
+    } else {
+        out.push_str(&converted.markdown);
+    }
+
+    if let Some(ledger) = ledger {
+        let view_key = format!("smart_read:pdf:pages={:?}:sel={:?}", input.pages, input.selector);
+        return Ok(ledger
+            .check_and_record_text(
+                abs,
+                display,
+                &view_key,
+                &bytes,
+                out,
+                input.force.unwrap_or(false),
+                input.diff_only.unwrap_or(true),
+            )
+            .into_text());
+    }
+    Ok(out)
+}
+
+fn slice_pdf_pages(markdown: &str, selector: &str, total_pages: usize) -> Result<String> {
+    let (ranges, _) = parse_line_ranges(selector, total_pages.max(1))?;
+    let mut selected = std::collections::BTreeSet::new();
+    for (s, e) in ranges {
+        for p in s..=e {
+            selected.insert(p);
+        }
+    }
+
+    let mut out = String::new();
+    let mut current_page: Option<usize> = None;
+    let mut matched_marker = false;
+    for line in markdown.split_inclusive('\n') {
+        if let Some(page_num) = parse_page_marker(line.trim()) {
+            matched_marker = true;
+            current_page = Some(page_num);
+        }
+        if current_page.is_some_and(|p| selected.contains(&p)) {
+            out.push_str(line);
+        }
+    }
+    if !matched_marker {
+        return Ok(markdown.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_page_marker(line: &str) -> Option<usize> {
+    let rest = line.strip_prefix("<!-- Page ")?.strip_suffix(" -->")?;
+    rest.trim().parse::<usize>().ok()
+}
+
+fn read_sqlite_file(abs: &Path, display: &str, input: &SmartReadInput) -> Result<String> {
+    let conn = Connection::open_with_flags(
+        abs,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open SQLite database read-only: {display}"))?;
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_SQLITE_ROW_LIMIT)
+        .clamp(1, MAX_SQLITE_ROW_LIMIT);
+
+    if let Some(query) = input.sqlite_query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_readonly_sql(query)?;
+        let mut stmt = conn
+            .prepare(query)
+            .with_context(|| format!("prepare SQLite query on {display}"))?;
+        let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+        let col_count = columns.len();
+        let mut rows_out = Vec::new();
+        let mut truncated = false;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if rows_out.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let mut obj = serde_json::Map::with_capacity(col_count);
+            for (idx, col) in columns.iter().enumerate() {
+                let val = sqlite_value_to_json(row.get_ref(idx)?);
+                obj.insert(col.clone(), val);
+            }
+            rows_out.push(Value::Object(obj));
+        }
+        return Ok(serde_json::to_string_pretty(&json!({
+            "database": display,
+            "query": query,
+            "columns": columns,
+            "row_count": rows_out.len(),
+            "truncated": truncated,
+            "rows": rows_out,
+        }))?);
+    }
+
+    // Schema overview: list tables/views with CREATE SQL and row counts.
+    let mut stmt = conn.prepare(
+        "SELECT name, type, sql FROM sqlite_master
+         WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+         ORDER BY type, name",
+    )?;
+    let mut tables = Vec::new();
+    let entries: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (name, obj_type, sql) in entries {
+        let escaped = name.replace('"', "\"\"");
+        let count_sql = format!("SELECT COUNT(*) FROM \"{escaped}\"");
+        let row_count: Option<i64> = conn.query_row(&count_sql, [], |r| r.get(0)).ok();
+        tables.push(json!({
+            "name": name,
+            "type": obj_type,
+            "rows": row_count,
+            "sql": sql,
+        }));
+    }
+    Ok(serde_json::to_string_pretty(&json!({
+        "database": display,
+        "table_count": tables.len(),
+        "tables": tables,
+    }))?)
+}
+
+fn validate_readonly_sql(query: &str) -> Result<()> {
+    // Reject multiple statements and write keywords even in addition to SQLITE_OPEN_READ_ONLY.
+    let trimmed = query.trim().trim_end_matches(';').trim();
+    ensure!(
+        !trimmed.contains(';'),
+        "sqlite_query must be a single read-only statement"
+    );
+    let upper = trimmed.to_ascii_uppercase();
+    let allowed_prefix = upper.starts_with("SELECT ")
+        || upper.starts_with("SELECT\n")
+        || upper.starts_with("WITH ")
+        || upper.starts_with("WITH\n")
+        || upper.starts_with("EXPLAIN ")
+        || upper.starts_with("PRAGMA ");
+    ensure!(
+        allowed_prefix,
+        "sqlite_query only permits read-only SELECT, WITH, EXPLAIN, or PRAGMA statements"
+    );
+    if upper.starts_with("PRAGMA ") && upper.contains('=') {
+        bail!("write PRAGMA statements are not permitted in read-only smart_read");
+    }
+    for forbidden in [
+        "INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "CREATE ", "REPLACE ", "ATTACH ",
+        "DETACH ", "VACUUM", "REINDEX",
+    ] {
+        ensure!(
+            !upper.contains(forbidden),
+            "forbidden write keyword '{}' in read-only sqlite_query",
+            forbidden.trim()
+        );
+    }
+    Ok(())
+}
+
+fn sqlite_value_to_json(val: ValueRef<'_>) -> Value {
+    match val {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(bytes) => json!(String::from_utf8_lossy(bytes)),
+        ValueRef::Blob(bytes) => json!(format!("<blob {} bytes>", bytes.len())),
+    }
+}
+
+fn read_archive_file(
+    abs: &Path,
+    display: &str,
+    lower_name: &str,
+    input: &SmartReadInput,
+) -> Result<String> {
+    let is_zip = lower_name.ends_with(".zip");
+    let is_targz = lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz");
+    let is_tar = lower_name.ends_with(".tar");
+
+    if let Some(member) = input.archive_member.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_archive_member_path(member)?;
+        let bytes = if is_zip {
+            extract_zip_member(abs, member)?
+        } else if is_targz {
+            extract_tar_gz_member(abs, member)?
+        } else if is_tar {
+            extract_tar_member(abs, member)?
+        } else {
+            bail!("unsupported archive format for {display}");
+        };
+        let text = String::from_utf8(bytes)
+            .with_context(|| format!("archive member '{member}' is not valid UTF-8"))?;
+
+        if let Some(ref jq_filter) = input.json_query {
+            let limit = input.limit.unwrap_or(100).clamp(1, 1000);
+            return run_json_query(&format!("{display}:{member}"), &text, jq_filter, limit);
+        }
+
+        let lines: Vec<&str> = text.lines().collect();
+        let (ranges, is_raw, capped) = resolve_requested_ranges(
+            input.selector.as_deref(),
+            input.start_line,
+            input.end_line,
+            lines.len(),
+        )?;
+        let mut out = format!("# {display}:{member} ({} lines)\n", lines.len());
+        for (idx, (start, end)) in ranges.into_iter().enumerate() {
+            if idx > 0 {
+                out.push_str("...\n");
+            }
+            for lno in start..=end {
+                if is_raw {
+                    let _ = writeln!(out, "{}", lines[lno - 1]);
+                } else {
+                    let _ = writeln!(out, "{lno}:{}", lines[lno - 1]);
+                }
+            }
+        }
+        if let Some(note) = capped {
+            out.push_str(&note);
+        }
+        return Ok(out);
+    }
+
+    // List archive entries with (path, mtime, len) cache
+    let entries = load_archive_entries_cached(abs, is_zip, is_targz)?;
+    let limit = input.limit.unwrap_or(200).clamp(1, 500);
+    let shown: Vec<Value> = entries
+        .iter()
+        .take(limit)
+        .map(|e| {
+            json!({
+                "path": e.path,
+                "size": e.size,
+                "dir": e.is_dir,
+            })
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&json!({
+        "archive": display,
+        "total_entries": entries.len(),
+        "shown": shown.len(),
+        "entries": shown,
+    }))?)
+}
+
+fn load_archive_entries_cached(
+    abs: &Path,
+    is_zip: bool,
+    is_targz: bool,
+) -> Result<Vec<ArchiveEntryInfo>> {
+    let meta = fs::metadata(abs)?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let identity = format!("{}:{}", meta.len(), mtime);
+
+    {
+        let cache = ARCHIVE_INDEX_CACHE.lock();
+        if let Some(hit) = cache.get(abs)
+            && hit.identity == identity
+        {
+            return Ok(hit.entries.clone());
+        }
+    }
+
+    let mut entries = Vec::new();
+    if is_zip {
+        let file = File::open(abs)?;
+        let mut archive = ZipArchive::new(BufReader::new(file))?;
+        for i in 0..archive.len() {
+            let entry = archive.by_index_raw(i)?;
+            entries.push(ArchiveEntryInfo {
+                path: entry.name().to_owned(),
+                size: entry.size(),
+                is_dir: entry.is_dir(),
+            });
+        }
+    } else if is_targz {
+        let file = File::open(abs)?;
+        let mut archive = TarArchive::new(GzDecoder::new(BufReader::new(file)));
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let path = entry.path()?.to_string_lossy().into_owned();
+            entries.push(ArchiveEntryInfo {
+                path,
+                size: entry.size(),
+                is_dir: entry.header().entry_type().is_dir(),
+            });
+        }
+    } else {
+        let file = File::open(abs)?;
+        let mut archive = TarArchive::new(BufReader::new(file));
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let path = entry.path()?.to_string_lossy().into_owned();
+            entries.push(ArchiveEntryInfo {
+                path,
+                size: entry.size(),
+                is_dir: entry.header().entry_type().is_dir(),
+            });
+        }
+    }
+
+    let mut cache = ARCHIVE_INDEX_CACHE.lock();
+    if cache.len() >= MAX_ARCHIVE_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        abs.to_path_buf(),
+        CachedArchiveIndex {
+            identity,
+            entries: entries.clone(),
+        },
+    );
+    Ok(entries)
+}
+
+fn validate_archive_member_path(member: &str) -> Result<()> {
+    let norm = member.replace('\\', "/");
+    ensure!(
+        !norm.starts_with('/') && !norm.split('/').any(|seg| seg == ".."),
+        "invalid archive_member path '{member}': path traversal not allowed"
+    );
+    Ok(())
+}
+
+fn extract_zip_member(abs: &Path, member: &str) -> Result<Vec<u8>> {
+    let file = File::open(abs)?;
+    let mut archive = ZipArchive::new(BufReader::new(file))?;
+    let mut entry = archive
+        .by_name(member)
+        .with_context(|| format!("member '{member}' not found in zip archive"))?;
+    ensure!(
+        entry.size() <= MAX_ARCHIVE_MEMBER_BYTES,
+        "archive member '{member}' is {} bytes, exceeding {} byte limit",
+        entry.size(),
+        MAX_ARCHIVE_MEMBER_BYTES
+    );
+    let mut buf = Vec::new();
+    let mut limited = (&mut entry).take(MAX_ARCHIVE_MEMBER_BYTES + 1);
+    limited.read_to_end(&mut buf)?;
+    ensure!(
+        (buf.len() as u64) <= MAX_ARCHIVE_MEMBER_BYTES,
+        "archive member '{member}' exceeded {} byte safety cap",
+        MAX_ARCHIVE_MEMBER_BYTES
+    );
+    Ok(buf)
+}
+
+fn extract_tar_gz_member(abs: &Path, member: &str) -> Result<Vec<u8>> {
+    let file = File::open(abs)?;
+    let mut archive = TarArchive::new(GzDecoder::new(BufReader::new(file)));
+    read_tar_member_from_archive(&mut archive, member)
+}
+
+fn extract_tar_member(abs: &Path, member: &str) -> Result<Vec<u8>> {
+    let file = File::open(abs)?;
+    let mut archive = TarArchive::new(BufReader::new(file));
+    read_tar_member_from_archive(&mut archive, member)
+}
+
+fn read_tar_member_from_archive<R: std::io::Read>(
+    archive: &mut TarArchive<R>,
+    member: &str,
+) -> Result<Vec<u8>> {
+    let want = member.trim_start_matches("./");
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().replace('\\', "/");
+        let clean = path.trim_start_matches("./");
+        if clean == want {
+            ensure!(
+                entry.size() <= MAX_ARCHIVE_MEMBER_BYTES,
+                "archive member '{member}' is {} bytes, exceeding {} byte limit",
+                entry.size(),
+                MAX_ARCHIVE_MEMBER_BYTES
+            );
+            let mut buf = Vec::new();
+            let mut limited = (&mut entry).take(MAX_ARCHIVE_MEMBER_BYTES + 1);
+            limited.read_to_end(&mut buf)?;
+            ensure!(
+                (buf.len() as u64) <= MAX_ARCHIVE_MEMBER_BYTES,
+                "archive member '{member}' exceeded {} byte safety cap",
+                MAX_ARCHIVE_MEMBER_BYTES
+            );
+            return Ok(buf);
+        }
+    }
+    bail!("member '{member}' not found in tar archive")
+}
+
+/// Execute an in-process `jaq` filter against JSON or JSONL/NDJSON text.
+pub fn run_json_query(display: &str, raw: &str, filter_src: &str, limit: usize) -> Result<String> {
+    let arena = Arena::default();
+    let loader = Loader::new(
+        jaq_core::defs()
+            .chain(jaq_std::defs())
+            .chain(jaq_json::defs()),
+    );
+    let modules = loader
+        .load(
+            &arena,
+            JaqFile {
+                code: filter_src,
+                path: (),
+            },
+        )
+        .map_err(|errs| anyhow!("invalid jq query '{filter_src}': {errs:?}"))?;
+    let extra_funs = [
+        native::run::<JustLut<Val>>(("debug", native::v(0), |cv| box_once(Ok(cv.1)))),
+        native::run::<JustLut<Val>>(("halt_error", native::v(1), |_cv| {
+            box_once(Err(Exn::from(jaq_core::Error::str("halt_error".to_owned()))))
+        })),
+    ];
+    let filter = Compiler::default()
+        .with_funs(
+            jaq_core::funs()
+                .chain(jaq_std::funs())
+                .chain(jaq_json::funs())
+                .chain(extra_funs),
+        )
+        .compile(modules)
+        .map_err(|errs| anyhow!("compile jq query '{filter_src}': {errs:?}"))?;
+
+    let inputs = parse_json_or_jsonl(raw, display)?;
+    let ctx = Ctx::<JustLut<Val>>::new(&filter.lut, Vars::new([]));
+
+    let mut results: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    'outer: for input_val in inputs {
+        for out in filter.id.run((ctx.clone(), input_val)) {
+            if results.len() >= limit {
+                truncated = true;
+                break 'outer;
+            }
+            let val = out.map_err(|e| anyhow!("jq evaluation error: {e:?}"))?;
+            let serde_val: Value = serde_json::from_str(&val.to_string())
+                .unwrap_or_else(|_| Value::String(val.to_string()));
+            results.push(serde_val);
+        }
+    }
+
+    let payload = if results.len() == 1 && !truncated {
+        results.into_iter().next().unwrap()
+    } else {
+        json!({
+            "file": display,
+            "query": filter_src,
+            "count": results.len(),
+            "truncated": truncated,
+            "results": results,
+        })
+    };
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+fn parse_json_or_jsonl(raw: &str, display: &str) -> Result<Vec<Val>> {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(single) = jaq_json::read::parse_single(trimmed.as_bytes()) {
+        return Ok(vec![single]);
+    }
+    // Fallback to JSONL / NDJSON stream (one JSON value per non-empty line).
+    let mut vals = Vec::new();
+    for (idx, line) in trimmed.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let parsed = jaq_json::read::parse_single(l.as_bytes())
+            .map_err(|e| anyhow!("invalid JSON/JSONL in {display} at line {}: {e}", idx + 1))?;
+        vals.push(parsed);
+    }
+    Ok(vals)
+}
+
+pub type ResolvedRanges = (Vec<(usize, usize)>, bool, Option<String>);
+
+/// Parse OMP-style multi-range / tail line selectors (e.g. `"1-40,120-160,-20"`, `"-50"`, `"10-25:raw"`).
+pub fn resolve_requested_ranges(
+    selector: Option<&str>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    total_lines: usize,
+) -> Result<ResolvedRanges> {
+    if total_lines == 0 {
+        return Ok((Vec::new(), false, None));
+    }
+    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        let (ranges, is_raw) = parse_line_ranges(sel, total_lines)?;
+        return Ok((ranges, is_raw, None));
+    }
+    if start_line.is_some() || end_line.is_some() {
+        let s = start_line.unwrap_or(1).max(1).min(total_lines);
+        let e = end_line.unwrap_or(total_lines).max(s).min(total_lines);
+        return Ok((vec![(s, e)], false, None));
+    }
+    if total_lines > DEFAULT_TEXT_LINE_LIMIT {
+        let note = format!(
+            "... [showing lines 1-{DEFAULT_TEXT_LINE_LIMIT} of {total_lines}; pass selector (e.g. \"{}-{total_lines}\" or \"-50\") or use code_summary/code_outline]\n",
+            DEFAULT_TEXT_LINE_LIMIT + 1
+        );
+        return Ok((vec![(1, DEFAULT_TEXT_LINE_LIMIT)], false, Some(note)));
+    }
+    Ok((vec![(1, total_lines)], false, None))
+}
+
+/// Parse comma-separated ranges & tail specs (`N`, `N-M`, `-N`) plus optional `:raw` modifier.
+pub fn parse_line_ranges(raw_sel: &str, total_lines: usize) -> Result<(Vec<(usize, usize)>, bool)> {
+    let mut is_raw = false;
+    let mut range_parts: Vec<&str> = Vec::new();
+    for segment in raw_sel.trim().trim_start_matches(':').split(':') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.eq_ignore_ascii_case("raw") {
+            is_raw = true;
+        } else {
+            range_parts.push(seg);
+        }
+    }
+    if range_parts.is_empty() {
+        return Ok((vec![(1, total_lines.min(DEFAULT_TEXT_LINE_LIMIT))], is_raw));
+    }
+
+    let joined = range_parts.join(",");
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for chunk in joined.split(',') {
+        let part = chunk.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(tail_str) = part.strip_prefix('-') {
+            let count: usize = tail_str
+                .parse()
+                .with_context(|| format!("invalid tail selector '{part}'"))?;
+            ensure!(count > 0, "tail count must be >= 1 in '{part}'");
+            let start = total_lines.saturating_sub(count).saturating_add(1).max(1);
+            ranges.push((start, total_lines));
+        } else if let Some((a, b)) = part.split_once('-') {
+            let s: usize = a
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid range start in '{part}'"))?;
+            let e: usize = b
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid range end in '{part}'"))?;
+            ensure!(s >= 1 && e >= s, "invalid line range '{part}' (expected 1 <= start <= end)");
+            if s <= total_lines {
+                ranges.push((s, e.min(total_lines)));
+            }
+        } else {
+            let line: usize = part
+                .parse()
+                .with_context(|| format!("invalid line number '{part}'"))?;
+            ensure!(line >= 1, "line number must be >= 1 in '{part}'");
+            if line <= total_lines {
+                ranges.push((line, line));
+            }
+        }
+    }
+    ensure!(
+        !ranges.is_empty(),
+        "selector '{raw_sel}' did not match any lines in file (total_lines={total_lines})"
+    );
+
+    // Sort and merge overlapping/touching ranges cleanly.
+    ranges.sort_by_key(|r| r.0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1 + 1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    Ok((merged, is_raw))
+}
+
+fn peek_magic(path: &Path) -> Result<Vec<u8>> {
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut buf = vec![0u8; 32];
+    let n = f.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn pdf_fixture(page_contents: &[&str], title: Option<&str>) -> Vec<u8> {
+        let font_id = 3 + page_contents.len() * 2;
+        let info_id = title.map(|_| font_id + 1);
+        let mut objects = Vec::with_capacity(font_id + usize::from(info_id.is_some()));
+        objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+
+        let kids = (0..page_contents.len())
+            .map(|index| format!("{} 0 R", 3 + index * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+            page_contents.len()
+        ));
+
+        for (index, content) in page_contents.iter().enumerate() {
+            let content_id = 4 + index * 2;
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 \
+                 {font_id} 0 R >> >> /Contents {content_id} 0 R >>"
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ));
+        }
+
+        objects.push(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_string(),
+        );
+        if let Some(title) = title {
+            objects.push(format!("<< /Title ({title}) >>"));
+        }
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+        }
+
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        let info = info_id.map_or_default(|id| format!(" /Info {id} 0 R"));
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R{info} >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    fn base_input(root: PathBuf, file: &str) -> SmartReadInput {
+        SmartReadInput {
+            root,
+            file: Some(PathBuf::from(file)),
+            selector: None,
+            start_line: None,
+            end_line: None,
+            hashline: None,
+            json_query: None,
+            sqlite_query: None,
+            archive_member: None,
+            pages: None,
+            limit: None,
+            force: None,
+            diff_only: None,
+            ledger_action: None,
+        }
+    }
+
+    #[test]
+    fn multi_range_tail_hashline_and_ledger_dedup_diff() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let lines: Vec<String> = (1..=40).map(|i| format!("let line_{i} = {i};")).collect();
+        fs::write(root.join("sample.rs"), lines.join("\n"))?;
+
+        let ledger = ReadLedger::new();
+        let store = EditStore::new();
+
+        let mut inp = base_input(root.clone(), "sample.rs");
+        inp.selector = Some("1-3,10-12,-2".into());
+        let r1 = execute(inp, Some(&ledger), Some(&store))?;
+        assert!(r1.starts_with("[sample.rs#"), "{r1}");
+        assert!(r1.contains("1:let line_1 = 1;"));
+        assert!(r1.contains("10:let line_10 = 10;"));
+        assert!(r1.contains("40:let line_40 = 40;"));
+
+        // Identical re-read hits UNCHANGED capsule
+        let mut inp2 = base_input(root.clone(), "sample.rs");
+        inp2.selector = Some("1-3,10-12,-2".into());
+        let r2 = execute(inp2, Some(&ledger), Some(&store))?;
+        assert!(r2.contains("[UNCHANGED] sample.rs"), "{r2}");
+
+        // Small edit triggers delta diff on full read
+        let r_full = execute(base_input(root.clone(), "sample.rs"), Some(&ledger), Some(&store))?;
+        assert!(r_full.contains("1:let line_1 = 1;"));
+        let mut lines2 = lines.clone();
+        lines2[15] = "let line_16 = 9999;".into();
+        fs::write(root.join("sample.rs"), lines2.join("\n"))?;
+        let r_delta = execute(base_input(root.clone(), "sample.rs"), Some(&ledger), Some(&store))?;
+        assert!(r_delta.contains("[UPDATED DIFF] sample.rs"), "{r_delta}");
+        assert!(r_delta.contains("+16:let line_16 = 9999;"), "{r_delta}");
+        Ok(())
+    }
+
+    #[test]
+    fn json_and_jsonl_jaq_queries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        fs::write(
+            root.join("pkg.json"),
+            r#"{"name":"demo","deps":{"a":"1.0","b":"2.0"}}"#,
+        )?;
+        fs::write(
+            root.join("events.jsonl"),
+            "{\"id\":1,\"ok\":true}\n{\"id\":2,\"ok\":false}\n",
+        )?;
+
+        let mut inp = base_input(root.clone(), "pkg.json");
+        inp.json_query = Some(".deps | keys".into());
+        let out = execute(inp, None, None)?;
+        let val: Value = serde_json::from_str(&out)?;
+        assert_eq!(val, json!(["a", "b"]));
+
+        let mut inp2 = base_input(root.clone(), "events.jsonl");
+        inp2.json_query = Some("select(.ok == false) | .id".into());
+        let out2 = execute(inp2, None, None)?;
+        let val2: Value = serde_json::from_str(&out2)?;
+        assert_eq!(val2, json!(2));
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_readonly_schema_select_and_write_guard() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let db_path = root.join("app.sqlite");
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+                 INSERT INTO users (name) VALUES ('alice'), ('bob');",
+            )?;
+        }
+
+        // Schema inspection
+        let schema_out = execute(base_input(root.clone(), "app.sqlite"), None, None)?;
+        let schema_val: Value = serde_json::from_str(&schema_out)?;
+        assert_eq!(schema_val["table_count"], 1);
+        assert_eq!(schema_val["tables"][0]["name"], "users");
+        assert_eq!(schema_val["tables"][0]["rows"], 2);
+
+        // SELECT query
+        let mut q = base_input(root.clone(), "app.sqlite");
+        q.sqlite_query = Some("SELECT name FROM users ORDER BY id".into());
+        let q_out = execute(q, None, None)?;
+        let q_val: Value = serde_json::from_str(&q_out)?;
+        assert_eq!(q_val["row_count"], 2);
+        assert_eq!(q_val["rows"][0]["name"], "alice");
+
+        // Reject DROP TABLE
+        let mut bad = base_input(root.clone(), "app.sqlite");
+        bad.sqlite_query = Some("DROP TABLE users".into());
+        assert!(execute(bad, None, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn zip_pdf_and_ipynb_readers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+
+        // 1. Zip archive
+        {
+            let zf = File::create(root.join("bundle.zip"))?;
+            let mut zw = zip::ZipWriter::new(zf);
+            zw.start_file("dir/hello.txt", zip::write::SimpleFileOptions::default())?;
+            zw.write_all(b"line one\nline two\nline three\n")?;
+            zw.finish()?;
+        }
+        let list_out = execute(base_input(root.clone(), "bundle.zip"), None, None)?;
+        assert!(list_out.contains("dir/hello.txt"), "{list_out}");
+        let mut mem = base_input(root.clone(), "bundle.zip");
+        mem.archive_member = Some("dir/hello.txt".into());
+        mem.selector = Some("2-3".into());
+        let mem_out = execute(mem, None, None)?;
+        assert!(mem_out.contains("2:line two"), "{mem_out}");
+        assert!(!mem_out.contains("1:line one"), "{mem_out}");
+
+        // 2. PDF
+        let pdf = pdf_fixture(
+            &[
+                "BT /F1 12 Tf 72 720 Td (Alpha first page content) Tj ET",
+                "BT /F1 12 Tf 72 720 Td (Beta second page content) Tj ET",
+            ],
+            Some("Spec Doc"),
+        );
+        fs::write(root.join("spec.pdf"), pdf)?;
+        let mut pdf_in = base_input(root.clone(), "spec.pdf");
+        pdf_in.pages = Some("2".into());
+        let pdf_out = execute(pdf_in, None, None)?;
+        assert!(pdf_out.contains("Spec Doc"), "{pdf_out}");
+        assert!(pdf_out.contains("Beta second page content"), "{pdf_out}");
+        assert!(!pdf_out.contains("Alpha first page content"), "{pdf_out}");
+
+        // 3. Notebook .ipynb
+        fs::write(
+            root.join("demo.ipynb"),
+            r#"{"cells":[{"cell_type":"code","source":["x = 1\n","print(x)"],"metadata":{},"outputs":[]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+        )?;
+        let nb_out = execute(base_input(root.clone(), "demo.ipynb"), None, None)?;
+        assert!(nb_out.contains("# %% [code] cell:0"), "{nb_out}");
+        assert!(nb_out.contains("print(x)"), "{nb_out}");
+        Ok(())
+    }
+}

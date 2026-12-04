@@ -88,6 +88,24 @@ const omp = {
   minimize(command, output, exit_code = 0) {
     return bridgeCall("minimize", { command, output, exit_code });
   },
+  repo_index(action = "map", opts = {}) {
+    return bridgeCall("repo_index", { action, ...opts });
+  },
+  smart_read(file, opts = {}) {
+    if (file && typeof file === "object") {
+      return bridgeCall("smart_read", { ...file });
+    }
+    return bridgeCall("smart_read", { ...(file !== undefined ? { file } : {}), ...opts });
+  },
+  memory(action = "recall", opts = {}) {
+    return bridgeCall("memory", { action, ...opts });
+  },
+  web_read(urlOrOpts, opts = {}) {
+    if (typeof urlOrOpts === "string") {
+      return bridgeCall("web_read", { url: urlOrOpts, ...opts });
+    }
+    return bridgeCall("web_read", { ...(urlOrOpts || {}) });
+  },
 };
 
 let cellStdout = "";

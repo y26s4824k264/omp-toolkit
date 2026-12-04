@@ -1,16 +1,19 @@
 # Architecture & Extraction Philosophy
 
-## Why `omp-toolkit` v2.0 exists
+## Why `omp-toolkit` v2.1 exists
 
-[Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.3`) is a batteries-included coding agent with high-performance Rust crates (`omp-ast`, `omp-xfs`, `omp-diff`, `omp-shell`, `omp-builtins`, `omp-vcs`, `omp-iso`, `omp-vfs`) paired with a tightly coupled TypeScript agent loop. Some OMP features intrinsically require owning the model loop (e.g., `Magic` edit's auxiliary model, `jfind`'s judge model, `TTSR` mid-stream token interception, `Advisor` sidecar turns, and Linux-only `TouchSession` UI cards).
+[Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.3`) is a batteries-included coding agent with high-performance Rust crates (`omp-ast`, `omp-xfs`, `omp-diff`, `omp-edit`, `omp-web`, `omp-shell`, `omp-builtins`, `omp-vcs`, `omp-iso`, `omp-vfs`) paired with a tightly coupled TypeScript agent loop. Some OMP features intrinsically require owning the model loop (e.g., `Magic` edit's auxiliary model, `jfind`'s judge model, `TTSR` mid-stream token interception, `Advisor` sidecar turns, and `snapcompact` visual frame compaction).
 
-`omp-toolkit` v2.0 extracts **all high-leverage deterministic engines** that operate at 100% fidelity inside any external coding agent (Antigravity, Claude Code, Codex, Cursor, VS Code, etc.) — without dragging in OMP's TypeScript runtime or interfering with host files:
+`omp-toolkit` v2.1 extracts **all high-leverage deterministic engines** (15 MCP tools) that operate at 100% fidelity inside any external coding agent (Antigravity, Claude Code, Codex, Cursor, VS Code, etc.) — without dragging in OMP's TypeScript runtime or polluting workspaces:
+- Zero-embedding incremental Tree-sitter repository index (`repo_index`: Repo Map, symbol search, OMP `jfind`-style lexical IDF ranking, static cross-file references) cached outside the repo in SQLite+FTS5
+- Session-wide anti-repeat-read `ReadLedger` (`UNCHANGED` capsules & `omp-diff` deltas) + multi-source `smart_read` (line selectors, `[path#TAG]` hashline snapshots, `jaq` JSON/JSONL, read-only SQLite, archives, `pdf-inspector` PDF→Markdown, `.ipynb` notebooks)
 - Native tree-sitter code intelligence (`code_summary` + `block_line`, `code_outline`, full-repo `ast_grep` & `ast_edit`)
-- Atomic multi-file / multi-hunk literal text editing (`batch_edit`) with optional post-edit `verify`
+- Atomic multi-file / multi-hunk + upstream `omp-edit` 5-mode editing (`hashline`, `apply_patch`, `patch`, `replace`, `sloppy`, `auto-generated-guard`, `.ipynb`, persistent `EditStore` registers/tags, and inline `verify`)
 - Persistent warm LSP & DAP pools with automatic external-disk reconciliation
 - Full-power embedded Bash 5.3 / Zsh 5.9 shell (`omp-shell` + `omp-builtins` in-process coreutils + 67 TOML minimizer pipelines + AST destructive-command guard)
-- Persistent Python 3 / JavaScript (Bun/Node) Code-Mode REPL (`eval`) wired to an authenticated loopback `omp.*` bridge so multi-turn inspection collapses into one turn
-- Native Rust `SessionStart` workspace snapshot hook (`session-start`) and universal `<=8.5 KB` serialized MCP response spill budgeting across all 11 tools
+- Persistent Python 3 / JavaScript (Bun/Node) Code-Mode REPL (`eval`) wired to an authenticated loopback `omp.*` bridge
+- Cross-session SQLite+FTS5 project & global knowledge memory (`memory`, `mnemopi`-inspired, with `blake3` `stale_files` verification) and clean `omp-web` + `pdf-inspector` reader (`web_read`)
+- Native Rust `SessionStart` workspace snapshot hook (`session-start`, surfacing nested `AGENTS.md`, cached index summary, and top project memories) and universal `<=8.5 KB` serialized MCP response spill budgeting across all 15 tools
 
 ---
 

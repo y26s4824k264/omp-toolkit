@@ -24,10 +24,16 @@ use crate::{
     code_ast::{self, AstEditInput, AstGrepInput, OutlineInput, SummaryInput},
     conflicts::{self, ConflictsInput},
     lsp::{self, LspInput, pool::LspPool},
+    memory::{self, MemoryInput},
     minimize::{self, MinimizeInput},
     path_guard::{read_utf8_file, resolve_file_in_root, resolve_root},
+    read_ledger::ReadLedger,
+    repo_index::{self, RepoIndexInput},
     shell::{self, ShellInput, ShellPool},
+    smart_read::{self, SmartReadInput},
+    web_read::{self, WebReadInput},
 };
+use omp_edit::store::EditStore;
 
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -47,7 +53,12 @@ pub struct EvalBridge {
 }
 
 impl EvalBridge {
-    pub async fn start(lsp_pool: Arc<LspPool>, shell_pool: Arc<ShellPool>) -> Result<Self> {
+    pub async fn start(
+        lsp_pool: Arc<LspPool>,
+        shell_pool: Arc<ShellPool>,
+        read_ledger: Arc<ReadLedger>,
+        edit_store: Arc<EditStore>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("bind eval loopback bridge")?;
@@ -62,9 +73,19 @@ impl EvalBridge {
                 };
                 let lsp_pool = Arc::clone(&lsp_pool);
                 let shell_pool = Arc::clone(&shell_pool);
+                let read_ledger = Arc::clone(&read_ledger);
+                let edit_store = Arc::clone(&edit_store);
                 let expected = expected_token.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, &expected, lsp_pool, shell_pool).await;
+                    let _ = handle_connection(
+                        stream,
+                        &expected,
+                        lsp_pool,
+                        shell_pool,
+                        read_ledger,
+                        edit_store,
+                    )
+                    .await;
                 });
             }
         });
@@ -115,6 +136,8 @@ async fn handle_connection(
     expected_token: &str,
     lsp_pool: Arc<LspPool>,
     shell_pool: Arc<ShellPool>,
+    read_ledger: Arc<ReadLedger>,
+    edit_store: Arc<EditStore>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -129,7 +152,7 @@ async fn handle_connection(
             if !constant_time_eq(req.token.as_bytes(), expected_token.as_bytes()) {
                 json!({ "ok": false, "error": "unauthorized bridge token" })
             } else {
-                match dispatch(req, lsp_pool, shell_pool).await {
+                match dispatch(req, lsp_pool, shell_pool, read_ledger, edit_store).await {
                     Ok(result) => json!({ "ok": true, "result": result }),
                     Err(err) => json!({ "ok": false, "error": format!("{err:#}") }),
                 }
@@ -149,6 +172,8 @@ async fn dispatch(
     req: BridgeRequest,
     lsp_pool: Arc<LspPool>,
     shell_pool: Arc<ShellPool>,
+    read_ledger: Arc<ReadLedger>,
+    edit_store: Arc<EditStore>,
 ) -> Result<Value> {
     let root = resolve_root(&req.root)?;
     let mut params = match req.params {
@@ -160,14 +185,47 @@ async fn dispatch(
     let obj = Value::Object(params);
 
     match req.method.as_str() {
+        "repo_index" => {
+            let input: RepoIndexInput = serde_json::from_value(obj)?;
+            tokio::task::spawn_blocking(move || repo_index::execute(input)).await?
+        }
+        "smart_read" => {
+            let input: SmartReadInput = serde_json::from_value(obj)?;
+            // Programmatic eval scripts do not emit raw files into LLM context, so they
+            // must not pollute the LLM's ReadLedger (except explicit ledger_action inspection).
+            let ledger_opt = input
+                .ledger_action
+                .is_some()
+                .then(|| Arc::clone(&read_ledger));
+            let text = tokio::task::spawn_blocking(move || {
+                smart_read::execute(input, ledger_opt.as_deref(), Some(&edit_store))
+            })
+            .await??;
+            Ok(Value::String(text))
+        }
+        "memory" => {
+            let input: MemoryInput = serde_json::from_value(obj)?;
+            tokio::task::spawn_blocking(move || memory::execute(input)).await?
+        }
+        "web_read" => {
+            let mut m = obj;
+            if let Some(map) = m.as_object_mut() {
+                map.remove("root");
+            }
+            let input: WebReadInput = serde_json::from_value(m)?;
+            web_read::execute(input).await
+        }
         "outline" => {
             let input: OutlineInput = serde_json::from_value(obj)?;
-            tokio::task::spawn_blocking(move || code_ast::code_outline(input)).await?
+            tokio::task::spawn_blocking(move || code_ast::code_outline_with_state(input, None))
+                .await?
         }
         "summary" => {
             let input: SummaryInput = serde_json::from_value(obj)?;
-            let text =
-                tokio::task::spawn_blocking(move || code_ast::code_summary(input)).await??;
+            let text = tokio::task::spawn_blocking(move || {
+                code_ast::code_summary_with_state(input, None, Some(&edit_store))
+            })
+            .await??;
             Ok(Value::String(text))
         }
         "ast_grep" => {
@@ -176,15 +234,21 @@ async fn dispatch(
         }
         "ast_edit" => {
             let input: AstEditInput = serde_json::from_value(obj)?;
-            code_ast::ast_edit(input).await
+            code_ast::ast_edit_with_ledger(input, Some(&read_ledger)).await
         }
         "batch_edit" => {
             let input: BatchEditInput = serde_json::from_value(obj)?;
-            batch_edit::execute(&shell_pool, input).await
+            batch_edit::execute_with_state(
+                &shell_pool,
+                input,
+                Some(&read_ledger),
+                Some(&edit_store),
+            )
+            .await
         }
         "git_conflicts" => {
             let input: ConflictsInput = serde_json::from_value(obj)?;
-            conflicts::execute(input).await
+            conflicts::execute_with_ledger(input, Some(&read_ledger)).await
         }
         "lsp" => {
             let input: LspInput = serde_json::from_value(obj)?;

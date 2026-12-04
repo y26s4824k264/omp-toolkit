@@ -14,17 +14,21 @@ use omp_toolkit::{
     eval::{self, EvalInput, EvalPool},
     lsp::{self, LspInput, pool::LspPool},
     mcp,
+    memory::{self, MemoryInput},
     minimize::{self, MinimizeInput},
+    repo_index::{self, RepoIndexInput},
     session_start,
     setup::{self, Client, SetupOptions},
     shell::{self, ShellInput, ShellPool},
+    smart_read::{self, SmartReadInput},
+    web_read::{self, WebReadInput},
 };
 
 #[derive(Parser)]
 #[command(
     name = "omp-toolkit",
     version,
-    about = "Full-power native MCP server & CLI extracting Oh My Pi's core engines (AST, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, conflicts, output minimizer)"
+    about = "Full-power native MCP server & CLI extracting Oh My Pi's core engines (AST, Repo Index, Smart Read + ReadLedger, Multi-mode Edit, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, Memory, Web Reader, conflicts, output minimizer)"
 )]
 struct Cli {
     /// Project root directory (defaults to current working directory).
@@ -111,11 +115,17 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// Atomic multi-file / multi-hunk text editing from a JSON file or stdin (`-`).
+    /// Atomic multi-file / multi-hunk or `omp-edit` multi-mode editing from a file or stdin (`-`).
     BatchEdit {
-        /// Path to JSON file containing an array of FileEditSpec entries, or `-` for stdin.
+        /// Path to JSON/patch payload file, or `-` for stdin.
         #[arg(long, default_value = "-")]
         file: String,
+        /// Edit mode: `hunks` (default), `hashline`, `replace`, `patch`, `apply_patch`, or `sloppy`.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Allow editing auto-generated files (`*.pb.go`, `DO NOT EDIT`, etc.).
+        #[arg(long)]
+        allow_generated: bool,
         /// Validate and preview diffs without modifying disk.
         #[arg(long)]
         dry_run: bool,
@@ -131,6 +141,117 @@ enum Command {
         /// Verification timeout in seconds (default: 60).
         #[arg(long)]
         verify_timeout: Option<u64>,
+    },
+    /// Zero-embedding incremental Tree-sitter repository index (`map`, `symbols`, `rank`, `references`, `refresh`, `status`, `clear`).
+    Index {
+        /// Action: `map`, `symbols`, `rank`, `references`, `refresh`, `status`, or `clear`.
+        action: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long = "keyword")]
+        keywords: Vec<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long = "lang")]
+        languages: Vec<String>,
+        #[arg(long)]
+        exported_only: bool,
+        #[arg(long = "focus-file")]
+        focus_files: Vec<String>,
+        #[arg(long)]
+        focus_query: Option<String>,
+        #[arg(long)]
+        no_refresh: bool,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        max_bytes: Option<usize>,
+    },
+    /// Multi-source smart reader (line selectors, hashline tags, JSON/JSONL `jaq`, SQLite, archives, PDF, `.ipynb`).
+    Read {
+        /// File inside `--root` (omit only when `--ledger-action` is set).
+        file: Option<PathBuf>,
+        /// Multi-range / tail line selector (e.g. `1-40,120-160,-20`).
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        start_line: Option<usize>,
+        #[arg(long)]
+        end_line: Option<usize>,
+        /// Disable `[path#TAG]` hashline header output.
+        #[arg(long)]
+        no_hashline: bool,
+        /// In-process `jq` query for JSON/JSONL files.
+        #[arg(long)]
+        json_query: Option<String>,
+        /// Read-only SQL query for `.sqlite`/`.db` files.
+        #[arg(long)]
+        sqlite_query: Option<String>,
+        /// Member path inside a `.zip`/`.tar`/`.tar.gz` archive.
+        #[arg(long)]
+        archive_member: Option<String>,
+        /// 1-based page selector for `.pdf` files (e.g. `1-3,7`).
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        ledger_action: Option<String>,
+    },
+    /// Cross-session SQLite FTS5 project & global knowledge memory (`retain`, `recall`, `list`, `edit`, `forget`, `stats`).
+    Memory {
+        action: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        id: Option<i64>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long = "tag-add")]
+        tags: Vec<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long = "file")]
+        files: Vec<String>,
+        #[arg(long)]
+        importance: Option<f64>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Clean web page, feed, and PDF URL reader powered by `omp-web` + `pdf-inspector`.
+    Web {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        html_file: Option<PathBuf>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        hidden: Option<String>,
+        #[arg(long)]
+        no_images: bool,
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        timeout_sec: Option<u64>,
+        #[arg(long)]
+        allow_private: bool,
     },
     /// Run a single LSP action (for warm reuse across turns, use `omp-toolkit mcp`).
     Lsp {
@@ -350,7 +471,7 @@ async fn main() -> Result<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&detected)?);
                 } else {
-                    println!("{:<18} {:<10} {}", "CLIENT", "DETECTED", "TARGET");
+                    println!("{:<18} {:<10} TARGET", "CLIENT", "DETECTED");
                     for row in detected {
                         println!(
                             "{:<18} {:<10} {}",
@@ -421,6 +542,9 @@ async fn main() -> Result<()> {
                 min_body_lines: None,
                 min_comment_lines: None,
                 compact: Some(!json),
+                force: None,
+                diff_only: None,
+                hashline: None,
             })?;
             print!("{out}");
             Ok(())
@@ -467,6 +591,7 @@ async fn main() -> Result<()> {
                 lang,
                 types: (!types.is_empty()).then_some(types),
                 include_imports: Some(include_imports),
+                force: None,
             })?;
             println!("{}", serde_json::to_string_pretty(&val)?);
             Ok(())
@@ -532,6 +657,8 @@ async fn main() -> Result<()> {
         }
         Command::BatchEdit {
             file,
+            mode,
+            allow_generated,
             dry_run,
             best_effort,
             diff,
@@ -542,20 +669,31 @@ async fn main() -> Result<()> {
                 let mut buf = String::new();
                 io::stdin()
                     .read_to_string(&mut buf)
-                    .context("read batch-edit JSON from stdin")?;
+                    .context("read batch-edit payload from stdin")?;
                 buf
             } else {
                 std::fs::read_to_string(&file)
-                    .with_context(|| format!("read batch-edit JSON file {file}"))?
+                    .with_context(|| format!("read batch-edit payload file {file}"))?
             };
-            let edits: Vec<FileEditSpec> =
-                serde_json::from_str(&raw).context("parse batch-edit JSON array")?;
+            let is_omp_mode = mode
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("hunks"));
+            let (edits, payload) = if is_omp_mode {
+                (Vec::new(), Some(raw))
+            } else {
+                let parsed: Vec<FileEditSpec> =
+                    serde_json::from_str(&raw).context("parse batch-edit JSON array")?;
+                (parsed, None)
+            };
             let pool = ShellPool::new();
             let res = batch_edit::execute(
                 &pool,
                 BatchEditInput {
                     root,
+                    mode,
+                    payload,
                     edits,
+                    allow_generated: Some(allow_generated),
                     dry_run: Some(dry_run),
                     best_effort: Some(best_effort),
                     diff: if diff { Some(true) } else { None },
@@ -566,6 +704,145 @@ async fn main() -> Result<()> {
             .await;
             pool.shutdown_all().await;
             let val = res?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
+        Command::Index {
+            action,
+            path,
+            query,
+            keywords,
+            kind,
+            languages,
+            exported_only,
+            focus_files,
+            focus_query,
+            no_refresh,
+            limit,
+            max_bytes,
+        } => {
+            let val = repo_index::execute(RepoIndexInput {
+                root,
+                action,
+                path,
+                query,
+                keywords: (!keywords.is_empty()).then_some(keywords),
+                kind,
+                languages: (!languages.is_empty()).then_some(languages),
+                exported_only: Some(exported_only),
+                focus_files: (!focus_files.is_empty()).then_some(focus_files),
+                focus_query,
+                refresh: Some(!no_refresh),
+                limit,
+                max_bytes,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
+        Command::Read {
+            file,
+            selector,
+            start_line,
+            end_line,
+            no_hashline,
+            json_query,
+            sqlite_query,
+            archive_member,
+            pages,
+            limit,
+            force,
+            ledger_action,
+        } => {
+            let out = smart_read::execute(
+                SmartReadInput {
+                    root,
+                    file,
+                    selector,
+                    start_line,
+                    end_line,
+                    hashline: Some(!no_hashline),
+                    json_query,
+                    sqlite_query,
+                    archive_member,
+                    pages,
+                    limit,
+                    force: Some(force),
+                    diff_only: None,
+                    ledger_action,
+                },
+                None,
+                None,
+            )?;
+            print!("{out}");
+            Ok(())
+        }
+        Command::Memory {
+            action,
+            scope,
+            id,
+            title,
+            content,
+            kind,
+            tags,
+            tag,
+            files,
+            importance,
+            query,
+            limit,
+        } => {
+            let val = memory::execute(MemoryInput {
+                action,
+                root: Some(root),
+                scope,
+                id,
+                title,
+                content,
+                kind,
+                tags: (!tags.is_empty()).then_some(tags),
+                tag,
+                files: (!files.is_empty()).then_some(files),
+                importance,
+                query,
+                limit,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
+        Command::Web {
+            url,
+            html_file,
+            base_url,
+            format,
+            mode,
+            hidden,
+            no_images,
+            selector,
+            pages,
+            timeout_sec,
+            allow_private,
+        } => {
+            let html = match html_file {
+                Some(p) => Some(
+                    std::fs::read_to_string(&p)
+                        .with_context(|| format!("read HTML file {}", p.display()))?,
+                ),
+                None => None,
+            };
+            let val = web_read::execute(WebReadInput {
+                url,
+                html,
+                base_url,
+                format,
+                mode,
+                hidden,
+                images: Some(!no_images),
+                selector,
+                pages,
+                timeout_sec,
+                max_bytes: None,
+                allow_private: Some(allow_private),
+            })
+            .await?;
             println!("{}", serde_json::to_string_pretty(&val)?);
             Ok(())
         }
@@ -615,7 +892,7 @@ async fn main() -> Result<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&statuses)?);
                 } else {
-                    println!("{:<16} {:<10} {:<10} {}", "SERVER", "STATUS", "VIA", "LANGUAGES / BINARY");
+                    println!("{:<16} {:<10} {:<10} LANGUAGES / BINARY", "SERVER", "STATUS", "VIA");
                     for s in statuses {
                         let detail = s
                             .resolved_binary

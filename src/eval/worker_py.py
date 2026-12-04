@@ -266,6 +266,32 @@ class _OmpBridge:
             {"command": command, "output": output, "exit_code": exit_code},
         )
 
+    def repo_index(self, action="map", **kwargs):
+        p = {"action": action}
+        p.update({k: v for k, v in kwargs.items() if v is not None})
+        return _bridge_call("repo_index", p)
+
+    def smart_read(self, file=None, **kwargs):
+        p = {}
+        if file is not None:
+            p["file"] = file
+        p.update({k: v for k, v in kwargs.items() if v is not None})
+        return _bridge_call("smart_read", p)
+
+    def memory(self, action="recall", **kwargs):
+        p = {"action": action}
+        p.update({k: v for k, v in kwargs.items() if v is not None})
+        return _bridge_call("memory", p)
+
+    def web_read(self, url=None, html=None, **kwargs):
+        p = {}
+        if url is not None:
+            p["url"] = url
+        if html is not None:
+            p["html"] = html
+        p.update({k: v for k, v in kwargs.items() if v is not None})
+        return _bridge_call("web_read", p)
+
 
 def _rss_mb():
     try:

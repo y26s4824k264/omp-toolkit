@@ -34,29 +34,27 @@ use crate::{
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LspInput {
-    /// Action to perform: `status`, `diagnostics`, `definition`, `references`, `hover`,
-    /// `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`,
-    /// `rename`, `rename_file`, `reload`, or `shutdown`.
+    /// `status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`, `rename`, `rename_file`, `reload`, `shutdown`.
     pub action: String,
-    /// Absolute project root directory.
+    /// Absolute project root.
     pub root: PathBuf,
-    /// Project-relative target file (required for file-scoped actions).
+    /// Relative target file.
     pub file: Option<PathBuf>,
-    /// Additional files for batch `diagnostics`.
+    /// Extra files for batch `diagnostics`.
     pub files: Option<Vec<PathBuf>>,
-    /// 1-based line number (optional when `symbol` is supplied).
+    /// 1-based line.
     pub line: Option<u32>,
-    /// 1-based column number (optional when `symbol` is supplied).
+    /// 1-based column.
     pub column: Option<u32>,
-    /// Symbol name (or `name#occurrence`) to locate position automatically without counting columns.
+    /// Symbol name (`name` or `name#N`) to auto-locate position.
     pub symbol: Option<String>,
-    /// Search query for `workspace_symbols`.
+    /// Query for `workspace_symbols`.
     pub query: Option<String>,
-    /// New symbol name (for `rename`) or new relative path/filename (for `rename_file`).
+    /// New name (`rename`) or path (`rename_file`).
     pub new_name: Option<String>,
-    /// For `rename` / `rename_file`: false (default) previews unified diff; true applies atomically.
+    /// `rename`/`rename_file`: false previews diff; true applies.
     pub apply: Option<bool>,
-    /// Per-request timeout in seconds (5 to 120, default 25).
+    /// Timeout seconds (5..=120, default: 25).
     pub timeout_sec: Option<u64>,
 }
 

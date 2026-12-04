@@ -8,7 +8,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
+use omp_edit::{
+    EditError, EditMode, EditResult, FileOp, Location, PathPolicy,
+    notebook::{notebook_to_editable_text, serialize_edited_notebook_text},
+    session::{ApplyRequest, EditWriter, Session, SessionConfig, WriteRequest, WriteResponse},
+    store::EditStore,
+    text::{normalize_to_lf, strip_bom},
+};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,8 +25,9 @@ use crate::{
     diff_util::{preserve_line_endings, unified_diff, write_atomic},
     path_guard::{
         display_relative, read_utf8_file, resolve_creatable_path_in_root, resolve_file_in_root,
-        resolve_root,
+        resolve_in_root, resolve_root,
     },
+    read_ledger::ReadLedger,
     shell::{self, ShellInput, ShellPool},
 };
 
@@ -28,45 +37,60 @@ const DRIFT_RECOVERY_LINES: usize = 50;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct EditHunk {
-    /// Exact literal text to find and replace (must be non-empty).
+    /// Exact literal text to replace.
     pub target: String,
-    /// Replacement text (may be empty to delete `target`).
+    /// Replacement text.
     pub replacement: String,
-    /// Optional 1-based inclusive start line to disambiguate duplicate targets.
+    /// Optional 1-based start line.
     pub start_line: Option<usize>,
-    /// Optional 1-based inclusive end line to disambiguate duplicate targets.
+    /// Optional 1-based end line.
     pub end_line: Option<usize>,
-    /// Replace every non-overlapping occurrence in scope (default: false).
+    /// Replace all occurrences (default: false).
     pub replace_all: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct FileEditSpec {
-    /// Project-relative (or in-root) target file path.
+    /// Relative target file path.
     pub path: PathBuf,
-    /// Ordered literal hunks applied sequentially to an existing file (mutually exclusive with `create`).
+    /// Literal hunks (XOR `create`).
     pub hunks: Option<Vec<EditHunk>>,
-    /// Full text content for creating a new file or replacing an existing file when `overwrite: true`.
+    /// Full file content to create/overwrite.
     pub create: Option<String>,
-    /// Allow replacing an existing file when `create` is provided (default: false).
+    /// Allow overwriting existing file with `create`.
     pub overwrite: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct BatchEditInput {
-    /// Absolute project root directory.
+    /// Absolute project root.
     pub root: PathBuf,
-    /// 1..=50 per-file edit specifications (`create` XOR `hunks`).
+    /// `"hunks"` (default), `"hashline"`, `"replace"`, `"patch"`, `"apply_patch"`, `"sloppy"`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Script/JSON payload for `omp-edit` modes (e.g. `[file#TAG]\nPUT 5.=7:\n+line`).
+    #[serde(default)]
+    pub payload: Option<String>,
+    /// 1..=50 file specs for `"hunks"` mode.
+    #[serde(default)]
     pub edits: Vec<FileEditSpec>,
-    /// Validate and preview without touching disk (default: false).
+    /// Allow editing auto-generated files (default: false).
+    #[serde(default)]
+    pub allow_generated: Option<bool>,
+    /// Preview without writing (default: false).
+    #[serde(default)]
     pub dry_run: Option<bool>,
-    /// Write valid files and report per-file errors instead of all-or-nothing rollback (default: false).
+    /// Write valid files and report errors (default: false).
+    #[serde(default)]
     pub best_effort: Option<bool>,
-    /// Include unified diffs in the response (defaults to `true` when `dry_run: true`, else `false`).
+    /// Include unified diffs.
+    #[serde(default)]
     pub diff: Option<bool>,
-    /// Optional shell verification command executed via `omp-shell` after successful writes.
+    /// Post-edit shell verification command.
+    #[serde(default)]
     pub verify: Option<String>,
-    /// Verification command timeout in seconds (default: 60, clamped 1..=150).
+    /// Verify timeout in seconds (1..=150, default: 60).
+    #[serde(default)]
     pub verify_timeout_sec: Option<u64>,
 }
 
@@ -87,21 +111,48 @@ enum StageOutcome {
 
 /// Validate, stage, and apply multi-file atomic text edits with optional post-edit verification.
 pub async fn execute(shell_pool: &ShellPool, input: BatchEditInput) -> Result<Value> {
+    execute_with_state(shell_pool, input, None, None).await
+}
+
+/// Session-aware variant wired to shared `ReadLedger` (invalidation on write) and `EditStore`
+/// (persistent hashline snapshot tags and named clipboard registers `@name`).
+pub async fn execute_with_state(
+    shell_pool: &ShellPool,
+    input: BatchEditInput,
+    ledger: Option<&ReadLedger>,
+    edit_store: Option<&EditStore>,
+) -> Result<Value> {
     let root = resolve_root(&input.root)?;
+    let mode_raw = input
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if let Some(ref mode_name) = mode_raw
+        && mode_name != "hunks"
+    {
+        return execute_omp_edit_mode(shell_pool, &root, mode_name, input, ledger, edit_store)
+            .await;
+    }
+
     ensure!(
         !input.edits.is_empty() && input.edits.len() <= MAX_FILES_PER_BATCH,
-        "edits must contain between 1 and {MAX_FILES_PER_BATCH} entries"
+        "edits must contain between 1 and {MAX_FILES_PER_BATCH} entries (or specify `mode` + `payload`)"
     );
 
     let dry_run = input.dry_run.unwrap_or(false);
     let best_effort = input.best_effort.unwrap_or(false);
     let include_diff = input.diff.unwrap_or(dry_run);
+    let allow_generated = input.allow_generated.unwrap_or(false);
+    let policy = build_path_policy(&root, allow_generated);
 
     let mut seen_paths = HashSet::new();
     let mut outcomes = Vec::with_capacity(input.edits.len());
 
     for spec in &input.edits {
-        match stage_one(&root, spec, &mut seen_paths) {
+        match stage_one(&root, spec, &policy, &mut seen_paths) {
             Ok(staged) => outcomes.push(StageOutcome::Ready(staged)),
             Err(err) => {
                 let display = spec.path.to_string_lossy().replace('\\', "/");
@@ -149,6 +200,7 @@ pub async fn execute(shell_pool: &ShellPool, input: BatchEditInput) -> Result<Va
             }
             StageOutcome::Ready(staged) => {
                 let changed = staged.created || staged.before != staged.after;
+                let mut new_tag: Option<String> = None;
                 if !dry_run && changed {
                     if let Some(parent) = staged.abs_path.parent()
                         && !parent.exists()
@@ -158,6 +210,17 @@ pub async fn execute(shell_pool: &ShellPool, input: BatchEditInput) -> Result<Va
                         })?;
                     }
                     write_atomic(&staged.abs_path, staged.after.as_bytes())?;
+                    if let Some(ledger) = ledger {
+                        ledger.invalidate_path(&staged.abs_path);
+                    }
+                    let (_, without_bom) = strip_bom(&staged.after);
+                    let norm_after = normalize_to_lf(without_bom);
+                    let tag = if let Some(store) = edit_store {
+                        store.record(&Location::Disk(staged.abs_path.clone()), &norm_after, None)
+                    } else {
+                        omp_edit::store::file_hash(&norm_after)
+                    };
+                    new_tag = Some(tag);
                 }
                 if changed {
                     files_changed += 1;
@@ -177,6 +240,9 @@ pub async fn execute(shell_pool: &ShellPool, input: BatchEditInput) -> Result<Va
                     "created": staged.created,
                     "hunks_applied": staged.hunks_applied,
                 });
+                if let Some(tag) = new_tag {
+                    entry["new_tag"] = json!(tag);
+                }
                 if !staged.notes.is_empty() {
                     entry["notes"] = json!(staged.notes);
                 }
@@ -189,6 +255,7 @@ pub async fn execute(shell_pool: &ShellPool, input: BatchEditInput) -> Result<Va
     }
 
     let mut payload = json!({
+        "mode": "hunks",
         "dry_run": dry_run,
         "best_effort": best_effort,
         "files_changed": files_changed,
@@ -196,21 +263,43 @@ pub async fn execute(shell_pool: &ShellPool, input: BatchEditInput) -> Result<Va
         "results": results,
     });
 
+    maybe_run_verify(
+        shell_pool,
+        &root,
+        &mut payload,
+        dry_run,
+        files_changed,
+        files_failed,
+        input.verify.as_deref(),
+        input.verify_timeout_sec,
+    )
+    .await;
+
+    Ok(payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_run_verify(
+    shell_pool: &ShellPool,
+    root: &Path,
+    payload: &mut Value,
+    dry_run: bool,
+    files_changed: usize,
+    files_failed: usize,
+    verify: Option<&str>,
+    verify_timeout_sec: Option<u64>,
+) {
     if !dry_run
         && files_changed > 0
         && files_failed == 0
-        && let Some(cmd) = input
-            .verify
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        && let Some(cmd) = verify.map(str::trim).filter(|s| !s.is_empty())
     {
-        let timeout_sec = input.verify_timeout_sec.unwrap_or(60).clamp(1, 150);
+        let timeout_sec = verify_timeout_sec.unwrap_or(60).clamp(1, 150);
         let verify_res = shell::execute(
             shell_pool,
             ShellInput {
                 action: Some("run".into()),
-                root: root.clone(),
+                root: root.to_path_buf(),
                 command: Some(cmd.to_owned()),
                 commands: None,
                 session_id: Some("batch-edit-verify".into()),
@@ -246,13 +335,223 @@ pub async fn execute(shell_pool: &ShellPool, input: BatchEditInput) -> Result<Va
             }),
         };
     }
+}
 
-    Ok(payload)
+fn build_path_policy(root: &Path, allow_generated: bool) -> PathPolicy {
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.to_path_buf());
+    PathPolicy {
+        cwd: root.to_path_buf(),
+        home_dir,
+        url_schemes: Vec::new(),
+        url_alias_schemes: Vec::new(),
+        plan_writable_roots: Vec::new(),
+        plan_active: false,
+        block_auto_generated: !allow_generated,
+    }
+}
+
+struct RootGuardedWriter<'a> {
+    root: PathBuf,
+    dry_run: bool,
+    ledger: Option<&'a ReadLedger>,
+}
+
+#[async_trait]
+impl EditWriter for RootGuardedWriter<'_> {
+    async fn write(&self, request: WriteRequest) -> EditResult<WriteResponse> {
+        let target = resolve_creatable_path_in_root(&self.root, &request.absolute)
+            .map_err(|e| EditError::apply(format!("root containment guard: {e:#}")))?;
+
+        let dest = if let Some(ref move_to) = request.move_to {
+            Some(
+                resolve_creatable_path_in_root(&self.root, move_to)
+                    .map_err(|e| EditError::apply(format!("root containment guard (move): {e:#}")))?,
+            )
+        } else {
+            None
+        };
+
+        let written = request.content.clone().unwrap_or_default();
+        if self.dry_run {
+            return Ok(WriteResponse {
+                written,
+                diagnostics_json: None,
+            });
+        }
+
+        match request.op {
+            FileOp::Delete => {
+                if target.exists() {
+                    let verified = resolve_in_root(&self.root, &target)
+                        .map_err(|e| EditError::apply(format!("delete guard: {e:#}")))?;
+                    fs::remove_file(&verified)
+                        .map_err(|e| EditError::apply(format!("delete {}: {e}", verified.display())))?;
+                }
+                if let Some(ledger) = self.ledger {
+                    ledger.invalidate_path(&target);
+                }
+            }
+            FileOp::Create | FileOp::Update => {
+                let write_path = dest.as_ref().unwrap_or(&target);
+                if let Some(parent) = write_path.parent()
+                    && !parent.exists()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| EditError::apply(format!("mkdir {}: {e}", parent.display())))?;
+                }
+                write_atomic(write_path, written.as_bytes())
+                    .map_err(|e| EditError::apply(format!("write {}: {e:#}", write_path.display())))?;
+                if let Some(ref dst) = dest
+                    && dst != &target
+                    && target.exists()
+                {
+                    let _ = fs::remove_file(&target);
+                }
+                if let Some(ledger) = self.ledger {
+                    ledger.invalidate_path(&target);
+                    if let Some(ref dst) = dest {
+                        ledger.invalidate_path(dst);
+                    }
+                }
+            }
+            FileOp::Noop => {}
+        }
+
+        Ok(WriteResponse {
+            written,
+            diagnostics_json: None,
+        })
+    }
+}
+
+async fn execute_omp_edit_mode(
+    shell_pool: &ShellPool,
+    root: &Path,
+    mode_name: &str,
+    input: BatchEditInput,
+    ledger: Option<&ReadLedger>,
+    edit_store: Option<&EditStore>,
+) -> Result<Value> {
+    let edit_mode = EditMode::parse(mode_name).ok_or_else(|| {
+        anyhow!(
+            "unknown edit mode '{mode_name}'; expected one of: hunks, hashline, replace, patch, apply_patch, sloppy"
+        )
+    })?;
+    let payload_text = input
+        .payload
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .context("`payload` is required when `mode` is set to an omp-edit mode")?;
+
+    let dry_run = input.dry_run.unwrap_or(false);
+    let include_diff = input.diff.unwrap_or(dry_run);
+    let allow_generated = input.allow_generated.unwrap_or(false);
+    let trimmed = payload_text.trim_start();
+    let raw_input = !trimmed.starts_with('{')
+        && matches!(
+            edit_mode,
+            EditMode::Hashline | EditMode::ApplyPatch | EditMode::Sloppy
+        );
+
+    let config = SessionConfig {
+        mode: edit_mode,
+        policy: build_path_policy(root, allow_generated),
+        allow_fuzzy: true,
+        fuzzy_threshold: 0.92,
+        enforce_seen_lines: false,
+        max_columns: 0,
+        raw_input,
+    };
+
+    // Dry runs operate on a forked EditStore so probes never mutate live tags/registers.
+    let store_handle = match edit_store {
+        Some(store) if dry_run => store.fork(),
+        Some(store) => store.clone(),
+        None => EditStore::new(),
+    };
+    let mut session = Session::new(config, store_handle.clone());
+    session.set_args_json(payload_text);
+    session.finish();
+
+    let writer = RootGuardedWriter {
+        root: root.to_path_buf(),
+        dry_run,
+        ledger,
+    };
+    let outcome = session
+        .apply(ApplyRequest::default(), &writer)
+        .await
+        .map_err(|err| anyhow!("{err}"))?;
+
+    let mut files_changed = 0usize;
+    let mut results = Vec::with_capacity(outcome.files.len());
+    for file in outcome.files {
+        let changed = file.op != FileOp::Noop;
+        if changed {
+            files_changed += 1;
+        }
+        let target_loc = file
+            .move_to
+            .as_ref()
+            .map_or_else(|| file.absolute.clone(), Clone::clone);
+        let new_tag = if file.op == FileOp::Delete {
+            None
+        } else {
+            file.new_text.as_deref().map(omp_edit::store::file_hash).or_else(|| {
+                store_handle.head_hash(&Location::Disk(target_loc))
+            })
+        };
+        let mut entry = json!({
+            "path": file.display,
+            "op": file.op.as_str(),
+            "status": if !changed { "unchanged" } else if dry_run { "dry_run" } else { file.op.as_str() },
+            "parse_regressed": file.parse_regressed,
+        });
+        if let Some(tag) = new_tag {
+            entry["new_tag"] = json!(tag);
+        }
+        if !file.warnings.is_empty() {
+            entry["warnings"] = json!(file.warnings);
+        }
+        if include_diff && !file.diff.is_empty() {
+            entry["diff"] = json!(file.diff);
+        }
+        if !file.text.is_empty() {
+            entry["summary"] = json!(file.text);
+        }
+        results.push(entry);
+    }
+
+    let mut response = json!({
+        "mode": edit_mode.as_str(),
+        "dry_run": dry_run,
+        "files_changed": files_changed,
+        "files_failed": 0,
+        "results": results,
+    });
+
+    maybe_run_verify(
+        shell_pool,
+        root,
+        &mut response,
+        dry_run,
+        files_changed,
+        0,
+        input.verify.as_deref(),
+        input.verify_timeout_sec,
+    )
+    .await;
+
+    Ok(response)
 }
 
 fn stage_one(
     root: &Path,
     spec: &FileEditSpec,
+    policy: &PathPolicy,
     seen_paths: &mut HashSet<PathBuf>,
 ) -> Result<StagedFile> {
     let has_create = spec.create.is_some();
@@ -282,7 +581,11 @@ fn stage_one(
             bail!("file already exists: {display} (pass `overwrite: true` to replace)");
         }
         let before = if existed {
-            read_utf8_file(&abs, MAX_READ_BYTES)?
+            let text = read_utf8_file(&abs, MAX_READ_BYTES)?;
+            if let Some(msg) = policy.auto_generated_message(&display, text.as_bytes()) {
+                bail!("{msg}");
+            }
+            text
         } else {
             String::new()
         };
@@ -308,7 +611,18 @@ fn stage_one(
     );
     let display = display_relative(root, &abs);
     let original = read_utf8_file(&abs, MAX_READ_BYTES)?;
-    let mut working = original.replace("\r\n", "\n");
+    if let Some(msg) = policy.auto_generated_message(&display, original.as_bytes()) {
+        bail!("{msg}");
+    }
+    let is_notebook = abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
+    let mut working = if is_notebook {
+        notebook_to_editable_text(&original, &display).map_err(|e| anyhow!("{e}"))?
+    } else {
+        original.replace("\r\n", "\n")
+    };
     let mut notes = Vec::new();
 
     for (idx, hunk) in hunks.iter().enumerate() {
@@ -400,7 +714,12 @@ fn stage_one(
         }
     }
 
-    let after = preserve_line_endings(&original, working);
+    let after = if is_notebook {
+        serialize_edited_notebook_text(Some(&original), &working, &display)
+            .map_err(|e| anyhow!("{e}"))?
+    } else {
+        preserve_line_endings(&original, working)
+    };
     Ok(StagedFile {
         abs_path: abs,
         display,
@@ -517,6 +836,7 @@ mod tests {
                 diff: None,
                 verify: None,
                 verify_timeout_sec: None,
+                ..Default::default()
             },
         )
         .await;
@@ -559,6 +879,7 @@ mod tests {
                 diff: None,
                 verify: None,
                 verify_timeout_sec: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -591,6 +912,7 @@ mod tests {
                 diff: None,
                 verify: None,
                 verify_timeout_sec: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -614,6 +936,7 @@ mod tests {
                 diff: None,
                 verify: None,
                 verify_timeout_sec: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -636,6 +959,7 @@ mod tests {
                 diff: None,
                 verify: None,
                 verify_timeout_sec: None,
+                ..Default::default()
             },
         )
         .await;
@@ -657,6 +981,7 @@ mod tests {
                 diff: None,
                 verify: None,
                 verify_timeout_sec: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -709,6 +1034,7 @@ mod tests {
                 diff: Some(true),
                 verify: Some("echo verify_ok".into()),
                 verify_timeout_sec: Some(15),
+                ..Default::default()
             },
         )
         .await?;
@@ -722,6 +1048,213 @@ mod tests {
         let after = fs::read_to_string(root.join("crlf.txt"))?;
         assert!(after.contains("line 1 fixed\r\nline 2 fixed\r\nline 3 dup\r\n"));
         assert!(after.contains("recovered_line\r\n"));
+        pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_generated_guard_blocks_pb_go_unless_allowed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = resolve_root(tmp.path())?;
+        fs::write(
+            root.join("api.pb.go"),
+            "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage api\nconst V = 1\n",
+        )?;
+        let pool = ShellPool::new();
+
+        let blocked = execute(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                edits: vec![FileEditSpec {
+                    path: PathBuf::from("api.pb.go"),
+                    hunks: Some(vec![EditHunk {
+                        target: "const V = 1".into(),
+                        replacement: "const V = 2".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: None,
+                    }]),
+                    create: None,
+                    overwrite: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(blocked.is_err(), "auto-generated file should be blocked by default");
+        assert!(format!("{:#}", blocked.unwrap_err()).contains("auto-generated"));
+
+        let allowed = execute(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                allow_generated: Some(true),
+                edits: vec![FileEditSpec {
+                    path: PathBuf::from("api.pb.go"),
+                    hunks: Some(vec![EditHunk {
+                        target: "const V = 1".into(),
+                        replacement: "const V = 2".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: None,
+                    }]),
+                    create: None,
+                    overwrite: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(allowed["files_changed"], 1);
+        assert!(fs::read_to_string(root.join("api.pb.go"))?.contains("const V = 2"));
+        pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hashline_mode_with_snapshot_tag_and_stale_tag_rejection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = resolve_root(tmp.path())?;
+        let file = root.join("greet.py");
+        let original = "def greet(name):\n    return f'hello {name}'\n";
+        fs::write(&file, original)?;
+
+        let store = EditStore::new();
+        let ledger = ReadLedger::new();
+        let tag = store.record(&Location::Disk(file.clone()), original, None);
+        let pool = ShellPool::new();
+
+        // Dry run preview leaves disk untouched
+        let script = format!("[greet.py#{tag}]\nPUT 2.=2:\n+    return f'hi {{name}}'\n");
+        let preview = execute_with_state(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                mode: Some("hashline".into()),
+                payload: Some(script.clone()),
+                dry_run: Some(true),
+                ..Default::default()
+            },
+            Some(&ledger),
+            Some(&store),
+        )
+        .await?;
+        assert_eq!(preview["files_changed"], 1);
+        assert_eq!(fs::read_to_string(&file)?, original);
+
+        // Apply with live tag succeeds
+        let applied = execute_with_state(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                mode: Some("hashline".into()),
+                payload: Some(script.clone()),
+                dry_run: Some(false),
+                ..Default::default()
+            },
+            Some(&ledger),
+            Some(&store),
+        )
+        .await?;
+        assert_eq!(applied["files_changed"], 1);
+        assert!(fs::read_to_string(&file)?.contains("hi {name}"));
+
+        // Reusing stale tag now fails cleanly
+        let stale = execute_with_state(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                mode: Some("hashline".into()),
+                payload: Some(script),
+                ..Default::default()
+            },
+            Some(&ledger),
+            Some(&store),
+        )
+        .await;
+        assert!(stale.is_err(), "stale hashline tag should be rejected");
+        pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_patch_mode_dry_run_and_apply() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = resolve_root(tmp.path())?;
+        fs::write(root.join("note.txt"), "alpha\nbeta\ngamma\n")?;
+        let pool = ShellPool::new();
+
+        let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n alpha\n-beta\n+BETA\n gamma\n*** End Patch\n";
+        let preview = execute(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                mode: Some("apply_patch".into()),
+                payload: Some(patch.into()),
+                dry_run: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(preview["files_changed"], 1);
+        assert_eq!(fs::read_to_string(root.join("note.txt"))?, "alpha\nbeta\ngamma\n");
+
+        let applied = execute(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                mode: Some("apply_patch".into()),
+                payload: Some(patch.into()),
+                dry_run: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(applied["files_changed"], 1);
+        assert_eq!(fs::read_to_string(root.join("note.txt"))?, "alpha\nBETA\ngamma\n");
+        pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notebook_ipynb_edit_preserves_json_structure() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = resolve_root(tmp.path())?;
+        fs::write(
+            root.join("analysis.ipynb"),
+            r#"{"cells":[{"cell_type":"code","source":["val = 1\n","print(val)"],"metadata":{},"outputs":[]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+        )?;
+        let pool = ShellPool::new();
+        let res = execute(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                edits: vec![FileEditSpec {
+                    path: PathBuf::from("analysis.ipynb"),
+                    hunks: Some(vec![EditHunk {
+                        target: "val = 1".into(),
+                        replacement: "val = 42".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: None,
+                    }]),
+                    create: None,
+                    overwrite: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(res["files_changed"], 1);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(root.join("analysis.ipynb"))?)?;
+        let src = parsed["cells"][0]["source"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<String>();
+        assert!(src.contains("val = 42"), "{src}");
         pool.shutdown_all().await;
         Ok(())
     }

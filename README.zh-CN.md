@@ -4,29 +4,33 @@
 
 从 [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.3`) 完整抽取的**纯 Rust 单二进制**全功能代码智能与执行引擎，原生支持 **Windows / macOS / Linux**（`x64` & `arm64`），一键适配 **Antigravity（反重力）**、**ChatGPT 桌面端 / Codex**、**WorkBuddy**、**CodeBuddy**、**Trae / Trae CN**、**Qoder**、**通义灵码**、**Claude Code**、**Cursor**、**VS Code / GitHub Copilot**、**Claude Desktop**、**Windsurf**、**Kiro**、**Cline**、**Roo Code**、**Zed** 及任意 stdio MCP 客户端。
 
-- **跨平台纯 Rust 单二进制全栈内核**：完整支持 macOS（`arm64`/`x64`）、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`）——内置 Oh My Pi 嵌入式 Bash 5.3 / Zsh 5.9 引擎（`omp-shell`）、67+ 跨平台进程内 coreutils（`omp-builtins`）、AST/LSP/DAP 引擎、多文件原子文本编辑（`batch_edit`）、原生 `SessionStart` 启动快照 Hook，以及持久 Python/JS Code-Mode `eval` 回环桥。
+- **跨平台纯 Rust 单二进制全栈内核**：完整支持 macOS（`arm64`/`x64`）、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`）——内置 Oh My Pi 嵌入式 Bash 5.3 / Zsh 5.9 引擎（`omp-shell`）、67+ 进程内 coreutils（`omp-builtins`）、AST/LSP/DAP/`omp-edit`/`omp-web` 引擎、零 Embedding 增量索引（`repo_index`）、会话级防重读账本（`ReadLedger`）、多源智能读取（`smart_read`）、跨会话项目记忆（`memory`）、原生 `SessionStart` 启动快照 Hook，以及持久 Python/JS Code-Mode `eval` 回环桥。
 - **默认自动补齐最全语言服务器**：`install.sh` / `install.ps1` 与 `omp-toolkit lsp-install` 会自动把 18 套主流语言服务器（TypeScript/JS、Vue 3、HTML/CSS/JSON/ESLint、Python Pyright + Ruff、YAML、Bash、Dockerfile、Tailwind CSS、Svelte、Astro、GraphQL、Prisma、Emmet、Vim、PHP、Go `gopls`、Rust `rust-analyzer`）安装到独立托管目录并自动发现，不污染全局环境（传 `--without-lsp` 可跳过）。
-- **全工具统一 `<=8.5 KB` 溢盘保护与安全护栏**：MCP 与 CLI 进程内直调、零 `/tmp` 临时 patch 泄漏；所有 11 个 MCP 工具的最终序列化响应均自动受 `<=8.5 KB` 内联预算保护（超限时保持合法 JSON 并将完整输出落盘给出 `spill_path`）；`shell` 内置 AST 级破坏性命令拦截（`analyze_approval`）。
+- **全工具统一 `<=8.5 KB` 溢盘保护与安全护栏**：MCP 与 CLI 进程内直调、零 `/tmp` 临时 patch 泄漏；所有 15 个 MCP 工具的最终序列化响应均自动受 `<=8.5 KB` 内联预算保护（超限时保持合法 JSON 并将完整输出落盘给出 `spill_path`）；`shell` 内置 AST 级破坏性命令拦截（`analyze_approval`）。
 - **对宿主 AI 零干扰、零污染**：绝不修改全局 `CLAUDE.md`、`AGENTS.md` 或 `GEMINI.md`；结构化改写与冲突解决默认只读预览 unified diff（`apply: false`）。
 - **内置跨平台一键适配与卸载**：`omp-toolkit setup` 支持 17 种国内外主流客户端的自动检测、演练预览（`--dry-run`）、一键接入和无痕卸载（`--remove`）。
 
 ---
 
-## 核心能力（11 个高杠杆 MCP 工具）
+## 核心能力（15 个高杠杆 MCP 工具）
 
-| MCP 工具 | 读写模式 | 抽取自 OMP (`v19.4.3`) 及扩展的核心能力 |
+| MCP 工具 | 读写模式 | 抽取自 OMP (`v19.4.3`) 及 v2.1 扩展核心能力 |
 | --- | --- | --- |
-| `code_summary` | 只读 | Tree-sitter AST 智能折叠阅读（按 `unfold_until_lines` 预算渐进 BFS 展开）+ **精准语法块展开（`block_line`）**（自动包含 Rust `#[...]`/`///` 注释、JS/TS/Java/C++ 文档注释、Vue SFC 区块及装饰器），读大文件省 60%–80% token 且保留精确行号。 |
-| `code_outline` | 只读 | Tree-sitter 毫秒级符号大纲（函数、结构体、类、接口、方法及精确起止行号），无需等待 LSP 启动。 |
-| `ast_grep` | 只读 | 全仓并行 AST 结构搜索（`omp-ast` + `omp-xfs`），自动遵守 `.gitignore`/worktree exclude、支持字面花括号 glob、自动推断语言、多 pattern、元变量捕获与分页。 |
-| `ast_edit` | 默认预览 | 全仓并行 AST 结构化改写，改写后强制执行 tree-sitter 语法校验；默认 `apply: false` 返回 unified diff，`apply: true` 原子写盘。 |
-| `batch_edit` | 多文件原子编辑 | 多文件 / 多 hunk 文本原子编辑（支持 `create` 与 `hunks` 互斥、CRLF 保留、`±50` 行唯一漂移自动恢复、`dry_run`、`best_effort`、unified `diff`），并支持写后通过嵌入式 `omp-shell` + 自动输出压缩执行内联 `verify` 命令校验。 |
-| `lsp` | 常驻连接池 | 跨平台常驻 LSP 连接池（自动同步宿主 Agent 的外部磁盘改写、`$/progress` 索引进度感知、安全开关 `OMP_LSP_DISABLE_PROJECT_CONFIG`/`OMP_LSP_DISABLE_LOCAL_BINARIES`、空闲 15 分钟自动休眠）。内置 55 种语言服务器配置，支持 `status`、`diagnostics`、`definition`、`references`、`hover`、`type_definition`、`implementation`、`symbols`、`workspace_symbols`、`code_actions`、`rename`、`rename_file`、`reload`、`shutdown`。 |
-| `shell` | 持久 + 并发批跑 | 满血嵌入式 Bash 5.3 / Zsh 5.9 引擎（`omp-shell` + `omp-builtins`，内置跨平台 `rg`/`fd`/`jq`/`sed`/`grep`/`awk`/`find`/`diff`/`perl`）：支持持久 `cwd`/env 会话、单次调用并发跑最多 12 条 `commands`、自动串联 `omp-shell::minimizer`（20+ Rust 过滤器 + 67 条 TOML 管道）、`<=8.5 KB` 溢盘、AST 危险命令拦截与可选 `track_changes` Git 变更追踪。 |
-| `eval` | 持久 Code Mode | 跨平台持久 Python 3 / JavaScript (Bun/Node) REPL（变量跨轮保留、>2 GB RSS 预警、超时 kill 自动重建），通过本地鉴权回环桥暴露 `ROOT` 与 `omp.*`（`outline`、`summary`、`ast_grep`、`ast_edit`、`batch_edit`、`lsp`、`shell`、`read`、`minimize`、`git_conflicts`），单回合编排多步分析与验证。 |
-| `debug` | 常驻多会话 | 跨平台常驻多会话 DAP 调试器，内置 OMP 14 种适配器配置（同时支持 stdio 与 TCP socket 如 `dlv`/`codelldb`），完整支持 `launch`、`attach`、条件断点、单步、`threads`、`stack_trace`、`scopes`、`variables`、`evaluate`、`output`、`terminate`。 |
-| `minimize_output` | 只读 | 基于 `omp-shell::minimizer` 的命令输出压缩器（20+ Rust 过滤器 + 67 条内置 TOML 管道，覆盖 `cargo`、`git`、`pytest`、`jest`、`tsc`、`go`、`docker`、`gradle` 等），支持非 0 退出码失败日志精准提炼。 |
-| `git_conflicts` | 默认预览 | 基于 `omp-xfs` 并行扫描全仓 2-way 与 diff3 3-way Git 冲突标记，支持按编号/批量结构化解决（`ours`/`theirs`/`base`/`both`/`both_reverse`/`delete`/`custom` 并支持 `@ours`/`@theirs`/`@base`/`@both` 展开），保留 CRLF，默认 diff 预览、`apply: true` 原子写盘。 |
+| `repo_index` | 只读（外部缓存） | **零 Embedding 增量 Tree-sitter 仓库索引**（SQLite+FTS5 缓存于仓库外，`mtime`+`blake3` 毫秒级跳过）：全局架构 **Repo Map**（`map`）、跨仓符号秒查（`symbols`）、继承自 OMP `jfind` 的**词法 IDF 文件与片段排序**（`rank`）与免 LSP 静态跨文件引用（`references`）。 |
+| `smart_read` | 只读 | **多源智能读取 + 会话 ReadLedger 防重读/增量 Diff** + `[path#TAG]` 哈希锚点：支持多段/尾部行选择器（`1-40,120-160,-20`）、进程内 `jaq` JSON/JSONL 切片、只读 SQLite 表结构/`SELECT`、`.zip`/`.tar`/`.tar.gz` 成员缓存读取、原生 `pdf-inspector` PDF 转 Markdown 与 `.ipynb` 单元格投影。 |
+| `code_summary` | 只读 | Tree-sitter AST 智能折叠阅读（`unfold_until_lines`）+ **精准语法块展开（`block_line`）**，接入会话 **ReadLedger**（防重复吐代码）与可选 `hashline: true` 锚点。 |
+| `code_outline` | 只读 | Tree-sitter 毫秒级符号大纲，无需等待 LSP 启动，接入会话 **ReadLedger**。 |
+| `ast_grep` | 只读 | 全仓并行 AST 结构搜索（`omp-ast` + `omp-xfs`），自动遵守 `.gitignore`/worktree exclude、自动推断语言、多 pattern、元变量捕获与分页。 |
+| `ast_edit` | 默认预览 | 全仓并行 AST 结构化改写，改写后强制 tree-sitter 语法校验；默认 `apply: false` 返回 diff，`apply: true` 原子写盘。 |
+| `batch_edit` | 多文件原子编辑 | 支持默认 `hunks` 模式及上游 `omp-edit` 5 模式（`hashline`/`apply_patch`/`patch`/`replace`/`sloppy` + 持久 `@register` 剪贴板）、默认开启自动生成文件守卫（`allow_generated`）、`.ipynb` 透明编辑、CRLF 保留、`±50` 行漂移恢复及内联 `verify`。 |
+| `lsp` | 常驻连接池 | 跨平台常驻 LSP 连接池（自动同步磁盘改写、`$/progress` 感知、安全开关、空闲自动休眠），内置 55 种服务器配置，支持 14 项语义操作。 |
+| `shell` | 持久 + 并发批跑 | 满血嵌入式 Bash 5.3 / Zsh 5.9 引擎（`omp-shell` + `omp-builtins`），支持持久会话、单次并发最多 12 条 `commands`、自动输出压缩、`<=8.5 KB` 溢盘、AST 危险命令拦截与 Git 变更追踪。 |
+| `eval` | 持久 Code Mode | 跨平台持久 Python 3 / JavaScript (Bun/Node) REPL，通过鉴权回环桥暴露 `ROOT` 与全部 `omp.*`（含 `repo_index`、`smart_read`、`memory`、`web_read`）。 |
+| `memory` | SQLite FTS5 | 跨会话项目与全局知识记忆库（借鉴 `mnemopi`）：支持 `camelCase`/词干/中文分词召回、重要度 × 时效 × BM25 排序，以及基于 `blake3` 的 **`stale_files` 过期自动告警**（启动时由 `SessionStart` 自动带出高优先级记忆）。 |
+| `web_read` | 只读 | 上游 `omp-web` 无 I/O 网页阅读器 + 纯 Rust `reqwest` (`rustls`) + PDF URL 自动转 Markdown（如 `arxiv.org/pdf/...`），支持离线 `html` 模式与 SSRF 内网防护。 |
+| `debug` | 常驻多会话 | 跨平台常驻多会话 DAP 调试器，内置 OMP 14 种适配器配置（stdio & TCP socket）。 |
+| `minimize_output` | 只读 | 基于 `omp-shell::minimizer` 的命令输出压缩器（20+ Rust 过滤器 + 67 条 TOML 管道）。 |
+| `git_conflicts` | 默认预览 | 并行扫描全仓 2-way 与 diff3 3-way Git 冲突标记并结构化解决，保留 CRLF，默认 diff 预览。 |
 
 ---
 
@@ -34,7 +38,7 @@
 
 | 软件 | 一键适配命令 | 适配方式与写入位置 |
 | --- | --- | --- |
-| **Google Antigravity（反重力）** | `./install.sh --client antigravity` | 生成自包含、可一键开关的原生插件包 `~/.gemini/config/plugins/omp-toolkit/`（`plugin.json` + 8 个高频工具 `eager` 的 `mcp_config.json` + 原生 `SessionStart` 快照 `hooks.json` + 含 `>150k` 多模态/缓存卫生规则的 `rules/AGENTS.md` + `SKILL.md`） |
+| **Google Antigravity（反重力）** | `./install.sh --client antigravity` | 生成自包含、可一键开关的原生插件包 `~/.gemini/config/plugins/omp-toolkit/`（`plugin.json` + 7 个核心高频工具 `eager` / 8 个按需 `lazy` 的 `mcp_config.json` + 原生 `SessionStart` 快照 `hooks.json` + 含 `>150k` 多模态/缓存卫生规则的 `rules/AGENTS.md` + `SKILL.md`） |
 | **Antigravity（仅全局 MCP）** | `./install.sh --client antigravity-mcp` | 原子合并到 `~/.gemini/config/mcp_config.json` |
 | **腾讯 WorkBuddy** | `./install.sh --client workbuddy` | 原子合并到 `~/.workbuddy-ai/mcp.json`（或共用 `~/.codebuddy/.mcp.json`，带 `type: stdio`）；也可用 `--print workbuddy` 粘贴到桌面端「连接器 → 自定义连接器」 |
 | **腾讯 CodeBuddy（CLI / IDE）** | `./install.sh --client codebuddy` | 原子合并到 `~/.codebuddy/.mcp.json`（`mcpServers.omp`，带 `type: stdio`） |
@@ -103,6 +107,19 @@ omp-toolkit setup --client cursor --remove
 ## CLI 常用示例
 
 ```sh
+# 零 Embedding 增量 Repo Map、跨仓符号查询与词法 IDF 文件排序
+omp-toolkit index map --root .
+omp-toolkit index symbols --query "OmpMcpServer"
+omp-toolkit index rank --query "ReadLedger unchanged diff"
+
+# 多源智能读取（多段/尾部选择器、hashline 锚点、JSON/SQLite/压缩包/PDF/.ipynb）
+omp-toolkit read Cargo.toml --selector "1-20,-10"
+omp-toolkit read package.json --json-query ".dependencies | keys"
+
+# 跨会话项目记忆与网页/PDF 纯净阅读
+omp-toolkit memory retain --title "鉴权链路" --content "JWT 校验入口位于 src/auth.rs" --file src/auth.rs
+omp-toolkit web --url "https://arxiv.org/pdf/1706.03762" --pages "1-2"
+
 # 智能折叠阅读大文件（按 ~120 行预算渐进展开）或精准展开单个完整语法块
 omp-toolkit summary src/code_ast.rs --unfold-until 120
 omp-toolkit summary src/code_ast.rs --block-line 135
@@ -145,7 +162,7 @@ printf '{"workspacePaths":["%s"]}' "$PWD" | omp-toolkit session-start
 ## 项目文档导航
 
 - [docs/clients.md](docs/clients.md) — 17 种国内外 AI 软件支持矩阵、一键适配/卸载与 GUI `PATH` 避坑指南
-- [docs/tools.md](docs/tools.md) — 11 个 MCP 工具参数手册与完整 CLI 参考
+- [docs/tools.md](docs/tools.md) — 15 个 MCP 工具参数手册与完整 CLI 参考
 - [docs/architecture.md](docs/architecture.md) — 抽取架构、全栈引擎布局与核心工程设计
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — 上游 Oh My Pi (`v19.4.3`) 与 RTK 开源归属声明
 

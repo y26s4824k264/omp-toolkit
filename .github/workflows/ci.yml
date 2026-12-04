@@ -31,7 +31,8 @@ jobs:
 
       - name: Run workspace unit & integration tests
         run: |
-          cargo test --locked -p omp-toolkit -p omp-diff -p omp-xfs -p omp-vfs -p omp-iso
+          cargo test --locked -p omp-toolkit -p omp-diff -p omp-xfs -p omp-vfs -p omp-iso -p omp-web
+          cargo test --locked -p omp-edit --lib
           cargo test --locked -p omp-ast --no-default-features
           cargo test --locked -p omp-shell --test minimizer_fixtures
 

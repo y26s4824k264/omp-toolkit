@@ -92,9 +92,17 @@ pub struct ConflictBlock {
 
 /// Dispatch `git_conflicts` (`scan` or `resolve`).
 pub async fn execute(input: ConflictsInput) -> Result<Value> {
+    execute_with_ledger(input, None).await
+}
+
+/// Ledger-aware `git_conflicts` that invalidates modified files when `apply: true`.
+pub async fn execute_with_ledger(
+    input: ConflictsInput,
+    ledger: Option<&crate::read_ledger::ReadLedger>,
+) -> Result<Value> {
     match input.action.trim().to_ascii_lowercase().as_str() {
         "scan" => scan_conflicts(input).await,
-        "resolve" => resolve_conflicts(input),
+        "resolve" => resolve_conflicts(input, ledger),
         other => bail!("unsupported git_conflicts action '{other}'; use `scan` or `resolve`"),
     }
 }
@@ -411,7 +419,10 @@ fn format_block(b: &ConflictBlock) -> Value {
     obj
 }
 
-fn resolve_conflicts(input: ConflictsInput) -> Result<Value> {
+fn resolve_conflicts(
+    input: ConflictsInput,
+    ledger: Option<&crate::read_ledger::ReadLedger>,
+) -> Result<Value> {
     let root = resolve_root(&input.root)?;
     let file_arg = input
         .file
@@ -433,6 +444,9 @@ fn resolve_conflicts(input: ConflictsInput) -> Result<Value> {
 
     if apply && after != before {
         write_atomic(&abs, after.as_bytes())?;
+        if let Some(ledger) = ledger {
+            ledger.invalidate_path(&abs);
+        }
     }
 
     let mut diff = unified_diff(&display, &before, &after);
@@ -505,7 +519,7 @@ fn build_resolution_plan(
         return Ok(plan);
     }
 
-    let idx = input.index.unwrap_or_else(|| if blocks.len() == 1 { 1 } else { 0 });
+    let idx = input.index.unwrap_or(if blocks.len() == 1 { 1 } else { 0 });
     ensure!(
         idx >= 1 && idx <= blocks.len(),
         "provide `index` (1..={}) or `all: true` when file has multiple conflicts",
@@ -546,10 +560,12 @@ fn apply_resolutions_to_text(
             }
         }
 
-        if replacement.is_empty() && !has_following && start_idx > 0 {
-            if let Some(prev) = raw_lines[start_idx - 1].strip_suffix('\r') {
-                raw_lines[start_idx - 1] = prev.to_owned();
-            }
+        if replacement.is_empty()
+            && !has_following
+            && start_idx > 0
+            && let Some(prev) = raw_lines[start_idx - 1].strip_suffix('\r')
+        {
+            raw_lines[start_idx - 1] = prev.to_owned();
         }
 
         raw_lines.splice(start_idx..=end_idx, replacement);
