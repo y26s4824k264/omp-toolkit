@@ -36,7 +36,7 @@ use crate::{
 pub struct LspInput {
     /// Action to perform: `status`, `diagnostics`, `definition`, `references`, `hover`,
     /// `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`,
-    /// `rename`, `rename_file`, or `shutdown`.
+    /// `rename`, `rename_file`, `reload`, or `shutdown`.
     pub action: String,
     /// Absolute project root directory.
     pub root: PathBuf,
@@ -74,6 +74,14 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
     let idle_timeout = load_idle_timeout(&root)?;
 
     match action.as_str() {
+        "reload" => {
+            let restarted = pool.reload_root(&root).await;
+            Ok(json!({
+                "status": "reloaded",
+                "root": root,
+                "restarted_servers": restarted,
+            }))
+        }
         "status" => {
             let active: Vec<Value> = pool
                 .active_servers()
@@ -85,6 +93,8 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                         "workspace_root": info.workspace_root,
                         "idle_secs": info.idle_secs,
                         "idle_timeout_ms": info.idle_timeout_ms.unwrap_or(0),
+                        "indexing": info.indexing,
+                        "active_progress": info.active_progress,
                     })
                 })
                 .collect();
@@ -148,11 +158,18 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
 
                 let mut all_diags = Vec::new();
                 let mut servers_used = Vec::new();
+                let mut indexing_servers = Vec::new();
                 let mut errors = Vec::new();
                 for srv in selected {
                     match get_or_start_server(pool, &defs, &root, srv, timeout, idle_timeout).await {
                         Ok(client) => {
                             let _ = client.reconcile_open_files().await;
+                            let finished_index = client
+                                .wait_for_index(timeout.min(Duration::from_secs(5)))
+                                .await;
+                            if !finished_index || !client.active_progress_tokens().await.is_empty() {
+                                indexing_servers.push(srv.def.name.clone());
+                            }
                             match client.diagnostics(&abs, timeout).await {
                                 Ok(items) => {
                                     servers_used.push(srv.def.name.clone());
@@ -166,13 +183,20 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                         Err(e) => errors.push(format!("{}: {e:#}", srv.def.name)),
                     }
                 }
-                reports.push(json!({
+                let indexing_in_progress = !indexing_servers.is_empty();
+                let mut report = json!({
                     "file": display,
                     "servers": servers_used,
                     "error_count": all_diags.iter().filter(|d| d["severity"] == "error").count(),
                     "diagnostics": all_diags,
+                    "indexing_in_progress": indexing_in_progress,
                     "server_errors": errors,
-                }));
+                });
+                if indexing_in_progress {
+                    report["indexing_servers"] = json!(indexing_servers);
+                    report["note"] = json!("Language server is still indexing; diagnostics may be incomplete until indexing completes (check `lsp` action `status`).");
+                }
+                reports.push(report);
             }
             Ok(json!({ "reports": reports }))
         }
@@ -486,7 +510,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             Ok(res)
         }
         other => bail!(
-            "unknown lsp action '{other}'; expected status, diagnostics, definition, references, hover, type_definition, implementation, symbols, workspace_symbols, code_actions, rename, rename_file, or shutdown"
+            "unknown lsp action '{other}'; expected status, diagnostics, definition, references, hover, type_definition, implementation, symbols, workspace_symbols, code_actions, rename, rename_file, reload, or shutdown"
         ),
     }
 }
@@ -571,8 +595,12 @@ fn simplify_location_item(root: &Path, item: Value) -> Value {
         .or_else(|| item.pointer("/location/range"));
 
     if let (Some(uri), Some(range)) = (uri, range) {
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let path = file_uri_to_path(uri)
-            .map(|p| display_relative(root, &p))
+            .map(|p| {
+                let normalized = p.canonicalize().unwrap_or(p);
+                display_relative(&canonical_root, &normalized)
+            })
             .unwrap_or_else(|_| uri.to_owned());
         let mut obj = json!({
             "path": path,

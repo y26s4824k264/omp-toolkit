@@ -1,25 +1,30 @@
 use std::{
     io::{self, Read},
     path::PathBuf,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use omp_toolkit::{
+    batch_edit::{self, BatchEditInput, FileEditSpec},
     code_ast::{self, AstEditInput, AstGrepInput, OutlineInput, RewriteRule, SummaryInput},
     conflicts::{self, ConflictsInput},
     dap::{self, DebugInput, session::DapManager},
+    eval::{self, EvalInput, EvalPool},
     lsp::{self, LspInput, pool::LspPool},
     mcp,
     minimize::{self, MinimizeInput},
+    session_start,
     setup::{self, Client, SetupOptions},
+    shell::{self, ShellInput, ShellPool},
 };
 
 #[derive(Parser)]
 #[command(
     name = "omp-toolkit",
     version,
-    about = "Lean native MCP server & CLI extracting Oh My Pi's core code intelligence (AST, LSP, DAP, conflicts, output minimizer)"
+    about = "Full-power native MCP server & CLI extracting Oh My Pi's core engines (AST, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, conflicts, output minimizer)"
 )]
 struct Cli {
     /// Project root directory (defaults to current working directory).
@@ -106,6 +111,27 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Atomic multi-file / multi-hunk text editing from a JSON file or stdin (`-`).
+    BatchEdit {
+        /// Path to JSON file containing an array of FileEditSpec entries, or `-` for stdin.
+        #[arg(long, default_value = "-")]
+        file: String,
+        /// Validate and preview diffs without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write valid files and report per-file errors instead of all-or-nothing rollback.
+        #[arg(long)]
+        best_effort: bool,
+        /// Include unified diffs in output.
+        #[arg(long)]
+        diff: bool,
+        /// Optional shell verification command to execute after successful writes.
+        #[arg(long)]
+        verify: Option<String>,
+        /// Verification timeout in seconds (default: 60).
+        #[arg(long)]
+        verify_timeout: Option<u64>,
+    },
     /// Run a single LSP action (for warm reuse across turns, use `omp-toolkit mcp`).
     Lsp {
         action: String,
@@ -140,6 +166,43 @@ enum Command {
         /// Reinstall/upgrade servers even if already found on PATH.
         #[arg(long)]
         force: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a command in the embedded Bash 5.3 / Zsh 5.9 engine with automatic OMP output minimization.
+    Shell {
+        /// Command line to execute.
+        command: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Disable automatic output minimization.
+        #[arg(long)]
+        no_minimize: bool,
+        /// Allow destructive commands blocked by the AST safety guard.
+        #[arg(long)]
+        allow_destructive: bool,
+        /// Report Git changed files before vs. after execution.
+        #[arg(long)]
+        track_changes: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a Python or JavaScript Code-Mode snippet with in-process `omp.*` helpers.
+    Eval {
+        /// Code cell to execute.
+        code: String,
+        /// Kernel language: `py` (default) or `js`.
+        #[arg(long, default_value = "py")]
+        lang: String,
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// Report Git changed files before vs. after execution.
+        #[arg(long)]
+        track_changes: bool,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -191,6 +254,8 @@ enum Command {
     },
     /// List supported built-in AST languages.
     Languages,
+    /// Native Antigravity `SessionStart` hook emitting a compact <=1500B workspace snapshot JSON.
+    SessionStart,
     /// Detect, configure, preview, or remove integrations for supported AI coding clients.
     Setup {
         /// Client(s) to configure: `auto`, `list`, `antigravity`, `antigravity-mcp`,
@@ -228,12 +293,19 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(cli.command, Command::SessionStart) {
+        let resp = session_start::run_hook(cli.root).await;
+        println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()));
+        return Ok(());
+    }
+
     let root = match cli.root {
         Some(r) => r,
         None => std::env::current_dir().context("resolve current directory")?,
     };
 
     match cli.command {
+        Command::SessionStart => unreachable!(),
         Command::Mcp => mcp::serve_stdio().await,
         Command::Languages => {
             println!("{}", code_ast::supported_languages());
@@ -458,6 +530,45 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&val)?);
             Ok(())
         }
+        Command::BatchEdit {
+            file,
+            dry_run,
+            best_effort,
+            diff,
+            verify,
+            verify_timeout,
+        } => {
+            let raw = if file == "-" {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("read batch-edit JSON from stdin")?;
+                buf
+            } else {
+                std::fs::read_to_string(&file)
+                    .with_context(|| format!("read batch-edit JSON file {file}"))?
+            };
+            let edits: Vec<FileEditSpec> =
+                serde_json::from_str(&raw).context("parse batch-edit JSON array")?;
+            let pool = ShellPool::new();
+            let res = batch_edit::execute(
+                &pool,
+                BatchEditInput {
+                    root,
+                    edits,
+                    dry_run: Some(dry_run),
+                    best_effort: Some(best_effort),
+                    diff: if diff { Some(true) } else { None },
+                    verify,
+                    verify_timeout_sec: verify_timeout,
+                },
+            )
+            .await;
+            pool.shutdown_all().await;
+            let val = res?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
         Command::Lsp {
             action,
             file,
@@ -538,6 +649,84 @@ async fn main() -> Result<()> {
                     "\nLanguage servers ready: {ready}/{} (run `omp-toolkit lsp-install --list` for details)",
                     summary.statuses.len()
                 );
+            }
+            Ok(())
+        }
+        Command::Shell {
+            command,
+            cwd,
+            timeout,
+            no_minimize,
+            allow_destructive,
+            track_changes,
+            json,
+        } => {
+            let pool = ShellPool::new();
+            let res = shell::execute(
+                &pool,
+                ShellInput {
+                    action: None,
+                    root,
+                    command: Some(command),
+                    commands: None,
+                    session_id: Some("cli".into()),
+                    cwd,
+                    env: None,
+                    timeout_sec: Some(timeout),
+                    minimize: Some(!no_minimize),
+                    max_bytes: None,
+                    allow_destructive: Some(allow_destructive),
+                    track_changes: Some(track_changes),
+                },
+            )
+            .await;
+            pool.shutdown_all().await;
+            let val = res?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if let Some(out) = val["output"].as_str() {
+                print!("{out}");
+                if !out.ends_with('\n') && !out.is_empty() {
+                    println!();
+                }
+            }
+            Ok(())
+        }
+        Command::Eval {
+            code,
+            lang,
+            timeout,
+            track_changes,
+            json,
+        } => {
+            let lsp_pool = Arc::new(LspPool::new());
+            let shell_pool = Arc::new(ShellPool::new());
+            let eval_pool = EvalPool::new(Arc::clone(&lsp_pool), Arc::clone(&shell_pool));
+            let res = eval::execute(
+                &eval_pool,
+                EvalInput {
+                    action: None,
+                    root,
+                    lang: Some(lang),
+                    code: Some(code),
+                    session_id: Some("cli".into()),
+                    timeout_sec: Some(timeout),
+                    max_bytes: None,
+                    track_changes: Some(track_changes),
+                },
+            )
+            .await;
+            eval_pool.shutdown_all().await;
+            shell_pool.shutdown_all().await;
+            lsp_pool.shutdown_all().await;
+            let val = res?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if let Some(out) = val["output"].as_str() {
+                print!("{out}");
+                if !out.ends_with('\n') && !out.is_empty() {
+                    println!();
+                }
             }
             Ok(())
         }

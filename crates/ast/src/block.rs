@@ -11,7 +11,9 @@
 //! The first outer attribute of a Rust item, `#[...]` or a `///` / `/** */`
 //! doc comment, resolves through the item, as the first decorator line does
 //! in grammars that nest decorators inside the declaration. Any other outer
-//! attribute resolves to its first line only, whatever its height.
+//! attribute resolves to its first line only, whatever its height. In other
+//! languages the first `///` / `/** */` doc comment of a run directly above a
+//! declaration resolves through that declaration.
 
 use std::{collections::BTreeSet, ops::Range};
 
@@ -165,7 +167,7 @@ fn resolve_block(
 	if node.has_error() {
 		return Ok(None);
 	}
-	let Some((end_line, end_byte)) = block_end(node) else {
+	let Some((end_line, end_byte)) = block_end(node, code) else {
 		return Ok(None);
 	};
 	Ok(Some((
@@ -192,8 +194,17 @@ fn resolve_block(
 /// attributes (`inner_attribute_item`) keep their own span. Returns `None`
 /// when a skipped attribute or the item carries a syntax error, for the same
 /// reason the caller refuses an error inside `node`.
-fn block_end(node: Node<'_>) -> Option<(u32, usize)> {
+///
+/// Other grammars keep a doc comment (`///`, `/** */`) as a comment beside
+/// the declaration it documents, so the first one of a run directly above a
+/// declaration opens the declaration through its end, past further comments
+/// in that run. A blank line ends the run, so a file header comment above
+/// imports keeps its own span.
+fn block_end(node: Node<'_>, code: &str) -> Option<(u32, usize)> {
 	if !is_outer_attribute(node) {
+		if is_doc_comment(node, code) && is_first_doc_comment(node, code) {
+			return documented_item_end(node);
+		}
 		return Some((node_content_end_line(node), node.end_byte()));
 	}
 	if is_first_outer_attribute(node) {
@@ -209,6 +220,62 @@ fn block_end(node: Node<'_>) -> Option<(u32, usize)> {
 		}
 	}
 	Some((node_start_line(node), node.end_byte()))
+}
+
+/// Is `node` a comment with a doc marker: `///` (not `////`, nor a `/// <…>`
+/// TypeScript directive or Doxygen trailing `///<`) or `/** */` (not `/**/` or
+/// `/***`)?
+fn is_doc_comment(node: Node<'_>, code: &str) -> bool {
+	if !node.is_extra() || !node.kind().contains("comment") {
+		return false;
+	}
+	let Some(text) = code.get(node.start_byte()..node.end_byte()) else {
+		return false;
+	};
+	(text.starts_with("///")
+		&& !text.starts_with("////")
+		&& !text[3..].trim_start().starts_with('<'))
+		|| (text.starts_with("/**") && !text.starts_with("/**/") && !text.starts_with("/***"))
+}
+
+/// Is no doc comment above `node` in the run of comments directly above it?
+fn is_first_doc_comment(node: Node<'_>, code: &str) -> bool {
+	let mut below = node;
+	let mut prev = node.prev_named_sibling();
+	while let Some(sibling) = prev {
+		if !sibling.is_extra() || node_content_end_line(sibling) + 1 < node_start_line(below) {
+			return true;
+		}
+		if is_doc_comment(sibling, code) {
+			return false;
+		}
+		below = sibling;
+		prev = sibling.prev_named_sibling();
+	}
+	true
+}
+
+/// The end of the declaration directly below the comment run that the doc
+/// comment `node` opens, or `node`'s own end when a blank line or the end of
+/// the container comes first. `None` when that declaration carries a syntax
+/// error.
+fn documented_item_end(node: Node<'_>) -> Option<(u32, usize)> {
+	let mut above = node;
+	let mut next = node.next_named_sibling();
+	while let Some(sibling) = next {
+		if node_start_line(sibling) > node_content_end_line(above) + 1 {
+			break;
+		}
+		if !sibling.is_extra() {
+			if sibling.has_error() {
+				return None;
+			}
+			return Some((node_content_end_line(sibling), sibling.end_byte()));
+		}
+		above = sibling;
+		next = sibling.next_named_sibling();
+	}
+	Some((node_content_end_line(node), node.end_byte()))
 }
 
 /// Is `node` an outer attribute of the Rust item after it: an
@@ -1633,7 +1700,7 @@ mod tests {
 				count += 1;
 			}
 			for index in 0..node.child_count() {
-				stack.push(node.child(index).expect("child in range"));
+				stack.push(node.child(index as u32).expect("child in range"));
 			}
 		}
 		count

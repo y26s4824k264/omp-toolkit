@@ -2,28 +2,31 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A lean, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/oh-my-pi)'s highest-value code intelligence engines — natively supporting **Windows**, **macOS**, and **Linux** (`x64` & `arm64`), and plugging cleanly into **Antigravity (AGY)**, **ChatGPT Desktop / Codex**, **WorkBuddy**, **CodeBuddy**, **Trae**, **Qoder**, **Tongyi Lingma**, **Claude Code**, **Cursor**, **VS Code / GitHub Copilot**, **Claude Desktop**, **Windsurf**, **Kiro**, **Cline**, **Roo Code**, **Zed**, and any stdio MCP client.
+A full-power, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/oh-my-pi) (`v19.4.3`)'s core engines — natively supporting **Windows**, **macOS**, and **Linux** (`x64` & `arm64`), and plugging cleanly into **Antigravity (AGY)**, **ChatGPT Desktop / Codex**, **WorkBuddy**, **CodeBuddy**, **Trae**, **Qoder**, **Tongyi Lingma**, **Claude Code**, **Cursor**, **VS Code / GitHub Copilot**, **Claude Desktop**, **Windsurf**, **Kiro**, **Cline**, **Roo Code**, **Zed**, and any stdio MCP client.
 
-- **Cross-platform single ~20 MB binary**: macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) — no Node.js runtime required for the core binary, no 94 MB embedded bash.
+- **Cross-platform single native binary**: macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) — embeds Oh My Pi's Bash 5.3 / Zsh 5.9 engine (`omp-shell`), 67+ cross-platform in-process coreutils (`omp-builtins`), AST/LSP/DAP engines, atomic `batch_edit`, native `SessionStart` workspace snapshot hook, and persistent Code-Mode `eval` bridge.
 - **Automatic full language-server provisioning**: `install.sh` / `install.ps1` and `omp-toolkit lsp-install` automatically provision 18 mainstream language servers (TypeScript/JS, Vue 3, HTML/CSS/JSON/ESLint, Python Pyright + Ruff, YAML, Bash, Dockerfile, Tailwind CSS, Svelte, Astro, GraphQL, Prisma, Emmet, Vim, PHP, Go `gopls`, Rust `rust-analyzer`) into an isolated managed directory (pass `--without-lsp` to skip).
-- **In-process MCP & CLI**: zero subprocess forking inside MCP, zero `/tmp` patch leaks.
-- **Non-intrusive by design**: never edits your global `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`; never competes with your agent's native `Edit` or `Bash`; structural rewrites and conflict resolutions default to dry-run unified diff preview (`apply: false`).
+- **In-process MCP & CLI with universal spill protection**: zero `/tmp` patch leaks, universal `<=8.5 KB` serialized MCP response budgeting with disk spill across all 11 tools, and AST destructive-command safety guards.
+- **Non-intrusive setup**: never edits your global `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`; structural rewrites and conflict resolutions default to dry-run unified diff preview (`apply: false`).
 - **Built-in one-click setup & rollback**: `omp-toolkit setup` configures or cleanly removes integrations across 17 supported international & Chinese AI clients.
 
 ---
 
-## Core Capabilities (8 Orthogonal MCP Tools)
+## Core Capabilities (11 MCP Tools)
 
-| Tool | Read / Write | What it extracts from Oh My Pi (`v19.1.0`) |
+| Tool | Read / Write | What it extracts from Oh My Pi (`v19.4.3`) |
 | --- | --- | --- |
-| `code_summary` | Read-only | Tree-sitter AST-folded reading with progressive BFS unfolding (`unfold_until_lines`) **and** syntactic block expansion (`block_line`, including Rust `#[...]`/`///` doc comments & Python/TS/Java decorators) — cuts large-file read tokens by 60–80% while keeping exact line anchors. |
+| `code_summary` | Read-only | Tree-sitter AST-folded reading with progressive BFS unfolding (`unfold_until_lines`) **and** syntactic block expansion (`block_line`, including Rust `#[...]`/`///` doc comments, JS/TS/Java/C++ doc comments, Vue SFC blocks, and decorators). |
 | `code_outline` | Read-only | Instant tree-sitter symbol map (functions, structs, classes, interfaces, methods & exact line ranges) with zero LSP startup cost. |
 | `ast_grep` | Read-only | Full-repository parallel AST search (`omp-ast` + `omp-xfs`) with `.gitignore`/worktree awareness, globs, automatic per-file language detection, multi-pattern captures, and pagination. |
 | `ast_edit` | Dry-run default | Full-repository parallel AST structural rewrites with mandatory post-rewrite tree-sitter syntax checks. Previews unified diff (`apply: false`) or writes atomically (`apply: true`). |
-| `lsp` | Persistent pool | Cross-platform warm LSP pool (auto-syncs external edits made by your host agent, auto-reaps servers idle for 15 min unless `idleTimeoutMs: 0`). Bundles OMP's 55-server `defaults.json` (+ `.omp/lsp.json` overrides). Supports `status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`, `rename`, and `rename_file` (`workspace/willRenameFiles`). |
+| `batch_edit` | Atomic multi-file | Atomic multi-file / multi-hunk literal text edits (`create` XOR `hunks`, CRLF preservation, `±50`-line unique drift auto-recovery, `dry_run`, `best_effort`, unified `diff`) with optional post-edit `verify` via embedded `omp-shell` + auto-minimizer. |
+| `lsp` | Persistent pool | Cross-platform warm LSP pool (auto-syncs external edits made by your host agent, indexing-progress awareness, security toggles `OMP_LSP_DISABLE_PROJECT_CONFIG`/`OMP_LSP_DISABLE_LOCAL_BINARIES`, auto-reaps idle servers). Supports `status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`, `rename`, `rename_file`, `reload`, and `shutdown`. |
+| `shell` | Persistent + Batch | Full-power embedded Bash 5.3 / Zsh 5.9 engine (`omp-shell` + `omp-builtins`: in-process `rg`, `fd`, `jq`, `sed`, `grep`, `awk`, `find`, `diff`, `perl`) with persistent `cwd`/env sessions, concurrent batch `commands` mode, automatic `omp-shell::minimizer` compression, `<=8.5 KB` inline cap with disk spill, AST destructive-command guard (`analyze_approval`), and optional Git change tracking. |
+| `eval` | Persistent Code Mode | Persistent cross-platform Python 3 and JavaScript (Bun/Node) REPL whose variables survive across turns, wired to an authenticated loopback `omp.*` bridge (`outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, `git_conflicts`) for single-turn multi-step code analysis & verification. |
 | `debug` | Persistent sessions | Cross-platform multi-session DAP debugger using OMP's 14-adapter `defaults.json` (both stdio & TCP socket adapters like `dlv`/`codelldb`). Supports `launch`, `attach`, conditional breakpoints, stepping, `threads`, `stack_trace`, `scopes`, `variables`, `evaluate`, `output`, and `terminate`. |
-| `minimize_output` | Read-only | Standalone extraction of OMP's command-aware output minimizer (20+ Rust filters + 67 TOML pipelines for `cargo`, `git`, `pytest`, `jest`, `tsc`, `go`, `docker`, `gradle`, etc.) — works on non-zero exit codes without bundling bash. |
-| `git_conflicts` | Dry-run default | Inspired by OMP's `conflict://` workflow: parallel full-repo scan for 2-way & diff3 3-way Git conflict markers, plus structured batch resolution (`ours`, `theirs`, `base`, `both`, `both_reverse`, `delete`, or `custom` with `@ours`/`@theirs`/`@base`/`@both` tokens), CRLF-safe, diff preview by default. |
+| `minimize_output` | Read-only | Command-aware output minimizer powered by `omp-shell::minimizer` (20+ Rust filters + 67 TOML pipelines for `cargo`, `git`, `pytest`, `jest`, `tsc`, `go`, `docker`, `gradle`, etc.). |
+| `git_conflicts` | Dry-run default | Parallel full-repo scan for 2-way & diff3 3-way Git conflict markers, plus structured batch resolution (`ours`, `theirs`, `base`, `both`, `both_reverse`, `delete`, or `custom`), CRLF-safe, diff preview by default. |
 
 ---
 
@@ -31,7 +34,7 @@ A lean, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/o
 
 | Software | One-Click Command | Integration Method |
 | --- | --- | --- |
-| **Google Antigravity (AGY)** | `./install.sh --client antigravity` | Native toggleable plugin at `~/.gemini/config/plugins/omp-toolkit/` (`plugin.json` + eager-configured `mcp_config.json` + `rules/AGENTS.md` + `SKILL.md`) |
+| **Google Antigravity (AGY)** | `./install.sh --client antigravity` | Self-sufficient native toggleable plugin at `~/.gemini/config/plugins/omp-toolkit/` (`plugin.json` + 8-tool eager `mcp_config.json` + native `SessionStart` `hooks.json` + `rules/AGENTS.md` + `SKILL.md`) |
 | **Antigravity (MCP only)** | `./install.sh --client antigravity-mcp` | Global `~/.gemini/config/mcp_config.json` |
 | **WorkBuddy (Tencent)** | `./install.sh --client workbuddy` | `~/.workbuddy-ai/mcp.json` (or shared `~/.codebuddy/.mcp.json`) with `type: stdio`; also `--print workbuddy` for UI Connectors |
 | **CodeBuddy (Tencent)** | `./install.sh --client codebuddy` | `~/.codebuddy/.mcp.json` (`mcpServers.omp`, `type: stdio`) |
@@ -123,6 +126,18 @@ omp-toolkit debug-adapters
 
 # Condense noisy build or failing test output
 cargo test 2>&1 | omp-toolkit minimize --cmd "cargo test" --exit-code 101
+
+# Run embedded Bash 5.3 shell with automatic output minimization
+omp-toolkit shell "cargo test" --track-changes
+
+# Run a Python or JS Code-Mode snippet with in-process omp.* helpers
+omp-toolkit eval "len(omp.outline('src/mcp.rs')['items'])" --lang py
+
+# Apply multi-file atomic text edits from JSON with inline verification
+omp-toolkit batch-edit --file edits.json --verify "cargo check"
+
+# Test the native Antigravity SessionStart workspace snapshot hook
+printf '{"workspacePaths":["%s"]}' "$PWD" | omp-toolkit session-start
 ```
 
 ---
@@ -132,7 +147,7 @@ cargo test 2>&1 | omp-toolkit minimize --cmd "cargo test" --exit-code 101
 - [docs/clients.md](docs/clients.md) — Supported AI software, one-click setup, GUI `PATH` tips, and clean uninstall
 - [docs/tools.md](docs/tools.md) — Complete MCP tool schemas and CLI reference
 - [docs/architecture.md](docs/architecture.md) — Extraction philosophy, crate layout, and engineering decisions
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Upstream Oh My Pi (`v19.1.0`) and RTK MIT license attributions
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Upstream Oh My Pi (`v19.4.3`) and RTK MIT license attributions
 
 ## License
 

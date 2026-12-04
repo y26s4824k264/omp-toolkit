@@ -1,60 +1,62 @@
 # Architecture & Extraction Philosophy
 
-## Why this rewrite exists
+## Why `omp-toolkit` v2.0 exists
 
-[Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) is a full batteries-included coding agent with ~80k lines of Rust crates and a tightly coupled TypeScript agent runtime. Many of its best features depend intrinsically on owning the model loop (e.g., `Magic` edit's auxiliary `smol` model, `jfind`'s System One judge model, `TTSR` mid-stream token interception, `Advisor` sidecar turns, and `Goal` token-budget steering).
+[Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.3`) is a batteries-included coding agent with high-performance Rust crates (`omp-ast`, `omp-xfs`, `omp-diff`, `omp-shell`, `omp-builtins`, `omp-vcs`, `omp-iso`, `omp-vfs`) paired with a tightly coupled TypeScript agent loop. Some OMP features intrinsically require owning the model loop (e.g., `Magic` edit's auxiliary model, `jfind`'s judge model, `TTSR` mid-stream token interception, `Advisor` sidecar turns, and Linux-only `TouchSession` UI cards).
 
-When extracting OMP capabilities for **external** coding agents (Antigravity, Claude Code, Codex, Cursor, VS Code, etc.), naively copying every subsystem produces bloat and conflicts:
-- Wrapping `Magic` or `jfind` without auxiliary models turns time-saving helpers into multi-turn overhead.
-- Exposing alternate file-editing tools (`hashline`/`sloppy`) fights the host agent's native diff UI, approval gates, and checkpoints.
-- Bundling the 38k-line embedded bash 5.3 engine + 67 coreutils adds ~94 MB of dead weight on macOS/Linux just to run log filters.
-- Spawning language servers from a short-lived CLI forces cold starts on every query.
-
-`omp-toolkit` follows a strict extraction rule: **extract only the capabilities that fill genuine gaps in external agents, operate at 100% fidelity outside OMP's runtime, and never interfere with the host agent.**
+`omp-toolkit` v2.0 extracts **all high-leverage deterministic engines** that operate at 100% fidelity inside any external coding agent (Antigravity, Claude Code, Codex, Cursor, VS Code, etc.) — without dragging in OMP's TypeScript runtime or interfering with host files:
+- Native tree-sitter code intelligence (`code_summary` + `block_line`, `code_outline`, full-repo `ast_grep` & `ast_edit`)
+- Atomic multi-file / multi-hunk literal text editing (`batch_edit`) with optional post-edit `verify`
+- Persistent warm LSP & DAP pools with automatic external-disk reconciliation
+- Full-power embedded Bash 5.3 / Zsh 5.9 shell (`omp-shell` + `omp-builtins` in-process coreutils + 67 TOML minimizer pipelines + AST destructive-command guard)
+- Persistent Python 3 / JavaScript (Bun/Node) Code-Mode REPL (`eval`) wired to an authenticated loopback `omp.*` bridge so multi-turn inspection collapses into one turn
+- Native Rust `SessionStart` workspace snapshot hook (`session-start`) and universal `<=8.5 KB` serialized MCP response spill budgeting across all 11 tools
 
 ---
 
 ## System Architecture
 
 ```text
-                        ┌───────────────────────────────────────────────┐
-                        │           Single Binary: omp-toolkit          │
-                        │                 (~19 MB Rust)                 │
-                        ├───────────────────────┬───────────────────────┤
-                        │  `omp-toolkit mcp`    │  `omp-toolkit <cmd>`  │
-                        │  (Stdio MCP Server)   │  (CLI + `setup`)      │
-                        └───────────┬───────────┴───────────┬───────────┘
-                                    │   100% in-process     │
-                                    ▼                       ▼
-┌─────────────────────┬───────────────────────┬───────────────────────┬──────────────────────┐
-│  src/code_ast.rs    │     src/lsp/*         │      src/dap/*        │ src/minimize.rs      │
-│  code_summary       │  Persistent LspPool   │  Persistent DapManager│  minimize_output     │
-│   + block_line      │  Auto disk didChange  │  Stdio + TCP Socket   │ src/conflicts.rs     │
-│  code_outline       │  Cross-platform rename│  14 OMP adapters      │  git_conflicts       │
-│  ast_grep / ast_edit│  55 OMP LSP servers   │  Output ring buffer   │  (scan + resolve)    │
-└─────────┬───────────┴───────────┬───────────┴───────────────────────┴──────────┬───────────┘
-          │                       │                                              │
-          ▼                       ▼                                              ▼
-┌─────────────────────┐ ┌─────────────────────┐                       ┌────────────────────┐
-│ crates/ast + xfs +  │ │    crates/diff      │                       │  crates/minimizer  │
-│ vfs (from OMP)      │ │  In-memory unified  │                       │  Standalone crate  │
-│ 17 tree-sitter langs│ │  diff (zero /tmp)   │                       │  (zero bash deps)  │
-└─────────────────────┘ └─────────────────────┘                       └────────────────────┘
+                       ┌─────────────────────────────────────────────────┐
+                       │          Single Binary: omp-toolkit v2.0        │
+                       │        (macOS / Linux / Windows native Rust)    │
+                       ├────────────────────────┬────────────────────────┤
+                       │   `omp-toolkit mcp`    │  `omp-toolkit <cmd>`   │
+                       │ (Stdio MCP + 8.5KB cap)│ (CLI / setup / hook)   │
+                       └───────────┬────────────┴───────────┬────────────┘
+                                   │     100% in-process    │
+                                   ▼                        ▼
+┌───────────────────┬─────────────────────┬───────────────────────┬──────────────────────┐
+│ src/code_ast.rs   │ src/lsp/* & dap/*   │ src/shell & src/eval  │ src/batch_edit.rs    │
+│  code_summary     │  Warm LspPool       │  Persistent ShellPool │  Atomic multi-hunk   │
+│   + block_line    │  Auto disk didChange│  Batch commands (x12) │  CRLF + ±50 drift    │
+│  code_outline     │  $/progress & reload│  Persistent Py/JS REPL│ src/conflicts.rs     │
+│  ast_grep/ast_edit│  55 LSP / 14 DAP    │  Loopback omp.* bridge│ src/session_start.rs │
+└────────┬──────────┴──────────┬──────────┴───────────┬───────────┴──────────┬───────────┘
+         │                     │                      │                      │
+         ▼                     ▼                      ▼                      ▼
+┌───────────────────┐ ┌─────────────────┐ ┌───────────────────────┐ ┌────────────────────┐
+│ crates/ast + xfs  │ │   crates/diff   │ │ crates/shell + iso +  │ │ src/output_budget  │
+│ + vfs (OMP 19.4.3)│ │ In-memory diff  │ │ builtins + vcs (19.4) │ │ <=8.5KB JSON/Text  │
+│ 17 native grammars│ │ (zero /tmp)     │ │ Bash 5.3 + minimizer  │ │ spill-to-disk FIFO │
+└───────────────────┘ └─────────────────┘ └───────────────────────┘ └────────────────────┘
 ```
 
 ---
 
 ## Key Engineering Decisions
 
-1. **Single Binary, Zero Subprocess Forking**:
-   `src/lib.rs` exposes all engines directly. `omp-toolkit mcp` calls `code_ast`, `lsp`, `dap`, and `minimize` in-process, avoiding subprocess overhead and eliminating leaked `/tmp/omp-edit-*.patch` files.
-2. **True Full-Repo AST Engine**:
-   Uses `omp_ast::search::{discover, find_page, rewrite}` backed by `omp-xfs` parallel gitignore/worktree-aware directory walking rather than single-file wrappers. `omp-ast` builds with `default-features = false` so 17 compiled native tree-sitter grammars work immediately without dragging in `wasmtime` / `cranelift`.
-3. **Standalone `omp-minimizer` Crate**:
-   `crates/minimizer` extracts OMP `v19.1.0`'s `crates/shell/src/minimizer` (all 20+ Rust filters and 67 TOML pipeline definitions) and replaces its sole coupling (`crate::bash::syntax` in `plan.rs`) with a self-contained quote-aware lexical classifier. All 801 upstream unit tests pass in <0.1s without compiling bash 5.3.
-4. **Host-Friendly Persistent LSP Pool**:
-   Because external agents edit files through their own native tools, `LspClient::sync_file` and `reconcile_open_files` compare cached document text against disk before every query, automatically sending `textDocument/didChange` + `didSave`. `rename` and `rename_file` compute diffs purely in memory via `omp-diff` and write atomically on `apply: true` across macOS, Linux, and Windows.
-5. **Unified Path Security (`src/path_guard.rs`)**:
-   Every file/directory operation across AST, LSP, DAP, and `minimize_output` flows through one canonicalization guard that enforces root containment and blocks `.git` metadata access.
-6. **Zero-Pollution Client Adapter (`src/setup.rs`)**:
-   `omp-toolkit setup` manages client MCP configs and Antigravity's native plugin directory atomically, preserves unrelated servers, snapshots `PATH` for GUI apps, and strictly refuses to inject instructions into `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`.
+1. **Single Binary, Zero Subprocess Forking for Core Engines**:
+   `src/lib.rs` exposes every engine directly. `omp-toolkit mcp` calls `code_ast`, `batch_edit`, `lsp`, `dap`, `shell`, `eval`, `minimize`, and `conflicts` in-process, avoiding wrapper overhead and eliminating leaked `/tmp/omp-edit-*.patch` files.
+2. **True Full-Repo AST Engine (`omp-ast` + `omp-xfs`)**:
+   Uses `omp_ast::search::{discover, find_page, rewrite}` backed by `omp-xfs` parallel gitignore/worktree-aware directory walking with literal-brace glob normalization and cooperative yielding. `omp-ast` builds with `default-features = false` so 17 compiled native tree-sitter grammars work immediately without dragging in `wasmtime` / `cranelift`.
+3. **Full Embedded Shell + Unified `omp-shell::minimizer`**:
+   Integrates Oh My Pi `v19.4.3`'s `crates/shell`, `crates/builtins`, `crates/vcs`, and `crates/iso` directly so both persistent/batch `shell` runs and standalone `minimize_output` share the exact same Bash-syntax-aware minimizer (20+ Rust filters + 67 TOML pipelines), cross-platform in-process coreutils (`rg`, `fd`, `jq`, `sed`, `grep`, `awk`, `find`, `diff`, `perl`), and AST-based `analyze_approval` destructive-command guard.
+4. **Loopback `omp.*` Code-Mode Bridge (`src/eval/`)**:
+   Rust hosts persistent Python 3 and Bun/Node worker processes per `(root, lang, session_id)` with 20-minute idle reaping, RSS >2 GB warnings, timeout kill-and-reset recovery, and an authenticated `127.0.0.1` loopback bridge exposing `outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, and `git_conflicts`.
+5. **Universal MCP Response Budgeting (`src/output_budget.rs`)**:
+   Every MCP tool return passes through `budget_text_response` or `budget_json_response` after serialization, accounting for JSON escaping so responses stay strictly `<=8.5 KB` (or caller's `max_bytes` on `shell`/`eval`) while preserving valid JSON and writing full payloads to a bounded 30-file FIFO spill directory.
+6. **Host-Friendly Persistent LSP Pool (`src/lsp/`)**:
+   Automatically reconciles external disk edits (`didChange` + `didSave`) before queries, tracks `$/progress` indexing state, exposes `reload`, guards untrusted repos with `OMP_LSP_DISABLE_PROJECT_CONFIG` / `OMP_LSP_DISABLE_LOCAL_BINARIES`, and auto-reaps idle servers.
+7. **Unified Path Security (`src/path_guard.rs`) & Zero-Pollution Setup (`src/setup.rs`)**:
+   Every file/directory operation enforces root containment and blocks `.git` metadata writes (`resolve_in_root`, `resolve_new_path_in_root`, `resolve_creatable_path_in_root`). `omp-toolkit setup` manages client MCP configs and Antigravity's native toggleable plugin (`plugin.json`, eager `mcp_config.json`, `SessionStart` `hooks.json`, `rules/AGENTS.md`, `SKILL.md`) without touching global `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or Antigravity's `config.json`.

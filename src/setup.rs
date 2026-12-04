@@ -239,11 +239,13 @@ pub fn render_snippet(client: Client, opts: &SetupOptions) -> Result<String> {
         Client::Antigravity => {
             let plugin = build_antigravity_plugin_manifest();
             let mcp = json!({ "mcpServers": { SERVER_KEY: antigravity_entry } });
+            let hooks = build_antigravity_hooks(&opts.binary);
             let rules = antigravity_rules_markdown();
             format!(
-                "# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/plugin.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/mcp_config.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/rules/AGENTS.md\n{}\n",
+                "# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/plugin.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/mcp_config.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/hooks.json\n{}\n\n# ~/.gemini/config/plugins/{PLUGIN_DIR_NAME}/rules/AGENTS.md\n{}\n",
                 serde_json::to_string_pretty(&plugin)?,
                 serde_json::to_string_pretty(&mcp)?,
+                serde_json::to_string_pretty(&hooks)?,
                 rules.trim_end()
             )
         }
@@ -537,6 +539,7 @@ fn setup_antigravity_plugin(
     let dir = antigravity_plugin_dir(home);
     let manifest_path = dir.join("plugin.json");
     let mcp_path = dir.join("mcp_config.json");
+    let hooks_path = dir.join("hooks.json");
     let rules_path = dir.join("rules").join("AGENTS.md");
     let skill_path = dir
         .join("skills")
@@ -548,6 +551,7 @@ fn setup_antigravity_plugin(
     let mcp_json = serde_json::to_string_pretty(&json!({
         "mcpServers": { SERVER_KEY: mcp_entry }
     }))? + "\n";
+    let hooks_json = serde_json::to_string_pretty(&build_antigravity_hooks(&opts.binary))? + "\n";
     let rules_md = antigravity_rules_markdown();
     let skill_md = antigravity_skill_markdown();
 
@@ -559,7 +563,7 @@ fn setup_antigravity_plugin(
             status: "dry_run".into(),
             target: dir.display().to_string(),
             message: format!(
-                "Would write plugin.json, mcp_config.json, rules/AGENTS.md, and skills/omp-code-intelligence/SKILL.md in {}",
+                "Would write plugin.json, mcp_config.json, hooks.json, rules/AGENTS.md, and skills/omp-code-intelligence/SKILL.md in {}",
                 dir.display()
             ),
         });
@@ -569,6 +573,7 @@ fn setup_antigravity_plugin(
     fs::create_dir_all(skill_path.parent().unwrap())?;
     write_atomic(&manifest_path, manifest.as_bytes())?;
     write_atomic(&mcp_path, mcp_json.as_bytes())?;
+    write_atomic(&hooks_path, hooks_json.as_bytes())?;
     write_atomic(&rules_path, rules_md.as_bytes())?;
     write_atomic(&skill_path, skill_md.as_bytes())?;
 
@@ -1148,7 +1153,7 @@ fn inspect_client(client: Client, home: &Path, check_system_apps: bool) -> (bool
             (
                 detected,
                 dir.display().to_string(),
-                "Native toggleable plugin bundle (plugin.json + eager mcp_config.json + rules/AGENTS.md + SKILL.md)".into(),
+                "Native toggleable plugin bundle (plugin.json + eager mcp_config.json + SessionStart hooks.json + rules/AGENTS.md + SKILL.md)".into(),
             )
         }
         Client::AntigravityMcp => {
@@ -1346,11 +1351,29 @@ fn build_antigravity_mcp_entry(binary: &Path, path_env: Option<String>) -> Value
                 "code_summary": { "eager": true },
                 "ast_grep": { "eager": true },
                 "ast_edit": { "eager": true },
-                "lsp": { "eager": true }
+                "batch_edit": { "eager": true },
+                "lsp": { "eager": true },
+                "shell": { "eager": true },
+                "eval": { "eager": true }
             }),
         );
     }
     entry
+}
+
+fn build_antigravity_hooks(binary: &Path) -> Value {
+    let cmd = format!("\"{}\" session-start", binary.to_string_lossy());
+    json!({
+        "omp-toolkit-snapshot": {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 5
+                }
+            ]
+        }
+    })
 }
 
 fn build_antigravity_plugin_manifest() -> Value {
@@ -1359,26 +1382,39 @@ fn build_antigravity_plugin_manifest() -> Value {
         "name": PLUGIN_DIR_NAME,
         "displayName": "OMP Code Intelligence",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Lean native Oh My Pi code intelligence: tree-sitter folded reading & block expansion, outlines, full-repo AST search/refactor, persistent LSP, persistent DAP debugging, Git conflict resolver, and CLI output minimization.",
+        "description": "Self-sufficient native Oh My Pi MCP suite: tree-sitter folded reading & block expansion, outlines, full-repo AST search/refactor, atomic multi-file batch_edit, persistent LSP, embedded Bash 5.3 shell with auto-minimizer & safety guard, persistent Python/JS Code-Mode eval with omp.* bridge, native SessionStart snapshot hook, universal <=8.5 KB spill budgeting, DAP debugging, and Git conflict resolver.",
         "repository": "https://github.com/y26s4824k264/omp-toolkit",
         "suggestedPrompts": [
             "Use code_summary and code_outline to inspect the architecture of this module without dumping full files",
-            "Run ast_grep across the repository and preview an ast_edit refactor diff",
-            "Check lsp diagnostics and references for the symbol I am changing"
+            "Run a batched shell check with automatic output minimization or an eval Python script combining omp.ast_grep and omp.lsp",
+            "Apply multi-file changes atomically with batch_edit and verify them in one step"
         ]
     })
 }
 
 fn antigravity_rules_markdown() -> &'static str {
-    r#"# OMP Code Intelligence
+    r#"# OMP Code Intelligence & Context Hygiene
 
-Prefer the `omp` MCP tools (`root` = absolute project/worktree path, `file` = project-relative path) when they save tokens or provide compiler-grade accuracy, while keeping native `read_file`, `edit_file`, `rg`, and `git` for small files (<300 lines), simple text/path lookups, and non-code files:
+Use `omp` MCP tools (`root` = absolute project/worktree path, `file` = project-relative path; all 11 tools enforce `<=8.5 KB` inline spill budgeting) alongside native `read_file` for small files (`<=300` lines) or known line ranges:
 
-- **Large or unfamiliar source files (>300 lines)**: call `code_summary` (e.g. `unfold_until_lines: 120`) or `code_outline` first to map structure, then `code_summary(block_line)` to expand only target syntactic blocks.
-- **Repo-wide structural search & refactors**: use `ast_grep` and `ast_edit` (preview diff with `apply: false` before `apply: true`).
-- **IDE semantics & cross-file renames**: use `lsp` (`diagnostics`, `definition`, `references`, `hover`, `implementation`, `workspace_symbols`, `code_actions`, and `rename`/`rename_file` with `apply: false` preview first; pass `symbol` or `symbol#occurrence` + `line`).
-- **On-demand specialized tools**: use `debug` for live DAP debugging, `minimize_output` to compress noisy build/test logs, and `git_conflicts` to scan and resolve 2-way/diff3 merge conflicts.
-- **Fallback without MCP** (e.g. sandboxed subagents): run the local `omp-toolkit` CLI (`summary|outline|ast-grep|ast-edit|lsp|minimize|conflicts`) via terminal commands.
+## Tool Routing
+- **Large or unfamiliar source files (`>300` lines)**: call `code_summary` (`unfold_until_lines: 120`) or `code_outline` first to map structure, then `code_summary(block_line)` to expand only target syntactic blocks (includes Rust attributes/doc comments, Vue SFCs, and decorators).
+- **Repo-wide structural search & refactors**: use `ast_grep` and `ast_edit` (preview unified diff with `apply: false` before `apply: true`).
+- **Multi-file / multi-hunk text edits (`>=2` hunks, `>=2` files, or edit + inline `verify`)**: use `batch_edit` instead of serial `edit_file` calls. Omit `start_line`/`end_line` for unique blocks (pass line bounds only to disambiguate duplicates; unique drifts `<=50` lines auto-recover); use `best_effort: true` for `>=3` files and `dry_run: true` to preview.
+- **IDE semantics & cross-file renames**: use `lsp` (`diagnostics`, `definition`, `references`, `hover`, `implementation`, `workspace_symbols`, `code_actions`, `reload`, and `rename`/`rename_file` with `apply: false` preview first; pass `symbol` or `symbol#occurrence` + `line`).
+- **Persistent & batch shell (`shell`)**: use `shell` for stateful sessions (preserves `cd`/env), concurrent batch `commands` (up to 12 independent searches/checks using in-process `rg`, `fd`, `jq`, `sed`, `grep`, `awk`, `perl`, or `git`), and noisy build/test commands (auto-compressed via OMP's 67 TOML pipelines + AST destructive-command guard).
+- **Stateful Code Mode (`eval`)**: use `eval` (`lang: "py"` or `"js"`) when multi-step data processing, pixel/DOM assertions, cross-file AST/LSP/conflict orchestration (`omp.outline`, `omp.summary`, `omp.ast_grep`, `omp.ast_edit`, `omp.batch_edit`, `omp.lsp`, `omp.shell`, `omp.read`, `omp.minimize`, `omp.git_conflicts`), or persistent variables across turns can collapse multiple tool turns into one.
+- **On-demand specialized tools**: use `debug` for live DAP debugging, `minimize_output` to compress saved logs, and `git_conflicts` to scan and resolve 2-way/diff3 merge conflicts.
+- **Fallback without MCP** (e.g. sandboxed subagents): run the local `omp-toolkit` CLI (`summary|outline|ast-grep|ast-edit|batch-edit|lsp|shell|eval|minimize|conflicts`).
+
+## Smart Image & Multimodal Hygiene (`>150k` TTFT Cliff)
+- Direct image reads are fine in **`<150k`-token sessions** for **1–2 UI/design screenshots** needing pixel-accurate judgment (suggest `/compact` before transitioning into long coding).
+- In **`>150k`-token sessions** or **bulk screenshot/QA/OCR audits**, loading `.png`/`.jpg`/`.webp` into the main session invalidates prompt cache and triggers a **3–7x TTFT cliff** — delegate those to a subagent returning **text-only** findings (or run programmatic checks in `eval`).
+
+## Context, Cache & SSE Hygiene
+- Read the `SessionStart` snapshot (`[omp-toolkit startup snapshot]`) before running `ls` or `git status`.
+- When any tool response includes a `spill_path`, inspect it selectively with ranged `read_file(StartLine, EndLine)` or `eval` rather than dumping the entire file.
+- Keep `batch_edit(verify)` and `shell` checks fast and targeted (`<=45s`; no long-running servers/watchers); avoid mid-session model/effort/Plan-Mode toggling (prompt-cache reset); split very large writes across turns to avoid SSE drops; suggest `/compact` or a fresh session past ~150k–250k tokens.
 "#
 }
 
@@ -1386,35 +1422,43 @@ fn antigravity_skill_markdown() -> &'static str {
     r#"---
 name: omp-code-intelligence
 description: >-
-  Use the local `omp` MCP server (extracted from Oh My Pi) for low-token tree-sitter code reading
+  Use the local `omp` MCP server (self-sufficient Oh My Pi extraction) for low-token tree-sitter code reading
   and syntactic block expansion (`code_summary`, `code_outline`), full-repository structural AST
-  search and refactoring (`ast_grep`, `ast_edit`), persistent IDE-grade LSP diagnostics/navigation/rename
-  (`lsp`), live DAP debugging (`debug`), noisy CLI log compression (`minimize_output`), and
-  structured Git merge conflict resolution (`git_conflicts`).
+  search and refactoring (`ast_grep`, `ast_edit`), atomic multi-file text editing (`batch_edit`),
+  persistent IDE-grade LSP diagnostics/navigation/rename/reload (`lsp`), persistent & batch embedded
+  Bash 5.3 execution with auto-minimization (`shell`), persistent Python/JS Code-Mode REPL with in-process
+  `omp.*` helpers (`eval`), live DAP debugging (`debug`), CLI log compression (`minimize_output`),
+  and structured Git merge conflict resolution (`git_conflicts`).
 ---
 
 # OMP Code Intelligence Workflow
 
-Use the `omp` MCP server alongside native file/terminal tools — never fight native edits for simple small changes.
+Use the self-sufficient `omp` MCP server (all 11 tools enforce `<=8.5 KB` inline spill budgeting) alongside native `read_file` for small files and known line ranges. Check the `[omp-toolkit startup snapshot]` injected by the `SessionStart` hook before issuing redundant `ls` or `git status` commands.
 
 ## When to reach for each tool
 
-1. **Large files (>300 lines) — save context tokens first**
+1. **Large files (`>300` lines) — save context tokens first**
    - Call `code_outline` for instant tree-sitter symbol maps (functions, structs, classes, methods + exact line ranges).
-   - Call `code_summary` (e.g. `unfold_until_lines: 120`) to see folded code structure with exact line numbers, or pass `block_line` to expand one full syntactic block (including Rust `#[...]` / `///` doc comments or Python/TS/Java decorators).
+   - Call `code_summary` (e.g. `unfold_until_lines: 120`) to see folded code structure with exact line numbers, or pass `block_line` to expand one full syntactic block (including Rust `#[...]` / `///` / `/** */` doc comments, Vue SFC blocks, or Python/TS/Java decorators).
 2. **Repo-wide structural search & refactors**
    - Call `ast_grep` with `root` + `patterns` (auto-detects languages and respects `.gitignore`; use `include`/`exclude` globs to narrow).
    - Call `ast_edit` with `apply: false` (default) first to inspect the unified diff and verify tree-sitter syntax checks; pass `apply: true` only after confirming the diff.
-3. **IDE semantics & cross-file renames**
-   - Call `lsp` (`status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`).
+3. **Atomic multi-file / multi-hunk text edits (`batch_edit`)**
+   - Batch edits across `>=2` hunks or `>=2` files (code, Vue/HTML/CSS, Markdown, JSON/YAML, configs) into one `batch_edit` call with optional post-edit `verify` (runs via embedded `omp-shell` with auto-minimizer).
+   - Omit `start_line`/`end_line` for unique blocks (unique drifts `<=50` lines auto-recover); pass `best_effort: true` for `>=3` files or `dry_run: true` for preview diffs.
+4. **IDE semantics & cross-file renames (`lsp`)**
+   - Call `lsp` (`status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`, `reload`).
    - Prefer passing `symbol` (or `symbol#occurrence` + `line`) instead of manually counting UTF-16 columns.
-   - For `rename` and `rename_file`, preview the diff first (`apply: false`), then apply atomically with `apply: true`.
-4. **Live debugging instead of print-statement guessing**
+   - For `rename` and `rename_file`, preview the diff first (`apply: false`), then apply atomically with `apply: true`. Use `reload` after branch switches or dependency installs.
+5. **Persistent & auto-minimized embedded Bash 5.3 (`shell`)**
+   - Run stateful commands in a persistent session (`session_id`, preserves `cd` & env) or pass `commands: [...]` to run up to 12 independent searches (`rg`, `fd`, `jq`, `git`) or build/lint/test checks concurrently.
+   - Output is automatically compressed via OMP's command-aware minimizer and capped at `<=8.5 KB` inline (spilling full output to disk with a readable `spill_path`). Destructive commands are blocked by the AST guard unless `allow_destructive: true`.
+6. **Stateful Python / JS Code Mode (`eval`)**
+   - Keep large parsed JSON/SQL/CAD structures or intermediate tables in memory across turns (`lang: "py"` or `"js"`).
+   - Call in-process `omp.*` helpers (`omp.outline`, `omp.summary`, `omp.ast_grep`, `omp.ast_edit`, `omp.batch_edit`, `omp.lsp`, `omp.shell`, `omp.read`, `omp.minimize`, `omp.git_conflicts`) inside one script cell to collapse multi-turn inspection loops into a single turn.
+7. **Live debugging, log compression & Git merge conflicts**
    - Call `debug` (`adapters` → `launch`/`attach` → `set_breakpoint` → `continue`/`step_*` → `stack_trace`/`scopes`/`variables`/`evaluate`/`output` → `terminate`).
-5. **Noisy build/test logs**
-   - Pass verbose `cargo`, `git`, `pytest`, `jest`, `tsc`, `go`, `docker`, or `gradle` outputs to `minimize_output` to surface failures cleanly.
-6. **Git merge conflicts**
-   - Call `git_conflicts` with `action: "scan"` to enumerate all 2-way and diff3 conflicts across the repo, then `action: "resolve"` (preview diff with `apply: false`, then write atomically with `apply: true`) using `ours`, `theirs`, `base`, `both`, `both_reverse`, `delete`, or `custom` (`@ours`/`@theirs`/`@base`/`@both`).
+   - Pass saved logs to `minimize_output`, and use `git_conflicts` (`scan` / `resolve`) to inspect and atomically resolve 2-way and diff3 conflicts.
 "#
 }
 
@@ -1703,19 +1747,38 @@ mod tests {
         assert_eq!(agy_mcp["mcpServers"]["omp"]["command"], bin_str);
         assert_eq!(agy_mcp["mcpServers"]["omp"]["env"]["PATH"], "/usr/local/bin:/usr/bin");
         let tools = agy_mcp["mcpServers"]["omp"]["tools"].as_object().unwrap();
-        for eager_tool in ["code_outline", "code_summary", "ast_grep", "ast_edit", "lsp"] {
+        for eager_tool in [
+            "code_outline",
+            "code_summary",
+            "ast_grep",
+            "ast_edit",
+            "batch_edit",
+            "lsp",
+            "shell",
+            "eval",
+        ] {
             assert_eq!(tools[eager_tool]["eager"], true, "{eager_tool} should be eager");
         }
         for lazy_tool in ["debug", "git_conflicts", "minimize_output"] {
             assert!(tools.get(lazy_tool).is_none(), "{lazy_tool} should stay lazy");
         }
+        let hooks: Value = serde_json::from_str(&fs::read_to_string(plugin_dir.join("hooks.json"))?)?;
+        let hook_cmd = hooks["omp-toolkit-snapshot"]["SessionStart"][0]["command"]
+            .as_str()
+            .expect("SessionStart hook command");
+        assert!(hook_cmd.contains(&bin_str), "{hook_cmd}");
+        assert!(hook_cmd.contains("session-start"), "{hook_cmd}");
         let rules_path = plugin_dir.join("rules/AGENTS.md");
         assert!(rules_path.is_file());
         let rules_md = fs::read_to_string(&rules_path)?;
         assert!(!rules_md.starts_with("---"), "rules/AGENTS.md must not have YAML frontmatter");
+        assert!(rules_md.len() < 8_000, "rules/AGENTS.md should stay well under 24KB");
         assert!(rules_md.contains("code_summary"));
+        assert!(rules_md.contains("batch_edit"));
         assert!(rules_md.contains("ast_grep"));
         assert!(rules_md.contains("lsp"));
+        assert!(rules_md.contains(">150k"));
+        assert!(rules_md.contains("SessionStart"));
         assert!(plugin_dir.join("skills/omp-code-intelligence/SKILL.md").is_file());
 
         // Verify Cursor preserved sibling server without Antigravity-only `tools` config
@@ -1764,6 +1827,7 @@ mod tests {
         assert_eq!(mcp["mcpServers"]["omp"]["tools"]["code_outline"]["eager"], true);
 
         let plugin_snippet = render_snippet(Client::Antigravity, &opts)?;
+        assert!(plugin_snippet.contains("hooks.json"));
         assert!(plugin_snippet.contains("rules/AGENTS.md"));
         assert!(plugin_snippet.contains("\"eager\": true"));
 

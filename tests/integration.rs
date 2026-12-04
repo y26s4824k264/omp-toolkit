@@ -342,7 +342,7 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
 
     let mut mcp = McpHarness::spawn().await?;
 
-    // 1. Verify exact lean 8-tool surface
+    // 1. Verify exact 11-tool surface
     let list = mcp.request("tools/list", json!({})).await?;
     let mut names: Vec<&str> = list["tools"]
         .as_array()
@@ -356,14 +356,99 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
         [
             "ast_edit",
             "ast_grep",
+            "batch_edit",
             "code_outline",
             "code_summary",
             "debug",
+            "eval",
             "git_conflicts",
             "lsp",
             "minimize_output",
+            "shell",
         ]
     );
+
+    // 1b. Persistent shell, Code-Mode eval, and atomic batch_edit over MCP
+    let sh_res: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "shell",
+            json!({ "root": root, "command": "echo mcp_shell_ok", "session_id": "it" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(sh_res["exit_code"], 0);
+    assert!(sh_res["output"].as_str().unwrap().contains("mcp_shell_ok"));
+
+    let eval_res: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "eval",
+            json!({
+                "root": root,
+                "lang": "py",
+                "session_id": "it",
+                "code": "o = omp.outline('demo.rs')\no['items'][0]['name']"
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(eval_res["ok"], true, "{eval_res}");
+    assert!(eval_res["output"].as_str().unwrap().contains("compute"));
+
+    let batch_res: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "batch_edit",
+            json!({
+                "root": root,
+                "edits": [
+                    { "path": "notes/hello.txt", "create": "alpha\nbeta\n" },
+                    { "path": "notes/hello.txt", "hunks": [{ "target": "beta", "replacement": "gamma" }] }
+                ]
+            }),
+        )
+        .await
+        .unwrap_or_default(),
+    )
+    .unwrap_or(Value::Null);
+    // Duplicate target path in the same batch must be rejected atomically
+    assert!(batch_res.is_null());
+
+    let batch_ok: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "batch_edit",
+            json!({
+                "root": root,
+                "edits": [
+                    { "path": "notes/hello.txt", "create": "alpha\nbeta\n" }
+                ],
+                "verify": "echo batch_verify_ok"
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(batch_ok["files_changed"], 1);
+    assert_eq!(batch_ok["verify"]["exit_code"], 0);
+    assert!(batch_ok["verify"]["output"].as_str().unwrap().contains("batch_verify_ok"));
+
+    let batch_hunk: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "batch_edit",
+            json!({
+                "root": root,
+                "edits": [
+                    {
+                        "path": "notes/hello.txt",
+                        "hunks": [
+                            { "target": "alpha", "replacement": "ALPHA" },
+                            { "target": "beta", "replacement": "BETA" }
+                        ]
+                    }
+                ]
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(batch_hunk["files_changed"], 1);
+    assert_eq!(fs::read_to_string(root.join("notes/hello.txt"))?, "ALPHA\nBETA\n");
 
     // 2. code_summary (folded + syntactic block_line expansion) & code_outline
     let summary = mcp
@@ -586,5 +671,30 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
     assert_eq!(fs::read_to_string(root.join("conflict.rs"))?, "fn main() {\n    let v = 2;\n}\n");
 
     mcp.close().await?;
+
+    // 8. Native Antigravity `session-start` CLI hook
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_omp-toolkit"))
+        .arg("session-start")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn omp-toolkit session-start")?;
+    if let Some(mut stdin) = hook.stdin.take() {
+        let payload = json!({ "workspacePaths": [root] }).to_string();
+        stdin.write_all(payload.as_bytes()).await?;
+        stdin.shutdown().await?;
+    }
+    let hook_out = timeout(Duration::from_secs(10), hook.wait_with_output())
+        .await
+        .context("wait for session-start")??;
+    assert!(hook_out.status.success(), "session-start must exit 0");
+    let hook_json: Value = serde_json::from_slice(&hook_out.stdout)?;
+    let snap = hook_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .context("session-start systemMessage")?;
+    assert!(snap.contains("[omp-toolkit startup snapshot]"), "{snap}");
+    assert!(snap.len() <= 1_500, "snapshot exceeded 1500 bytes: {}", snap.len());
+
     Ok(())
 }

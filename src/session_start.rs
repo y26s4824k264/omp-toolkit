@@ -1,0 +1,672 @@
+//! Native Rust `SessionStart` hook for Google Antigravity.
+//!
+//! Reads the hook JSON payload from stdin, resolves the active workspace root,
+//! collects a compact Git + project + 2-level layout snapshot (plus >24 KB rule
+//! truncation warnings) capped at <=1500 UTF-8 bytes, and emits Antigravity's
+//! `injectSteps` JSON protocol. Always exits 0 with `{}` on any error so session
+//! startup is never blocked.
+
+use std::{
+    env, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tokio::{process::Command, time::timeout};
+
+use crate::output_budget::slice_utf8;
+
+const MAX_STDIN_BYTES: usize = 256 * 1024;
+const STDIN_TIMEOUT_MS: u64 = 1_500;
+const GIT_TIMEOUT_MS: u64 = 800;
+const MAX_SNAPSHOT_BYTES: usize = 1_500;
+const ANTIGRAVITY_RULE_MAX_BYTES: u64 = 24_000;
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "target",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".cache",
+    ".turbo",
+    "coverage",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".tox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".idea",
+    "vendor",
+];
+
+const PROJECT_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pnpm-workspace.yaml",
+    "go.mod",
+    "pyproject.toml",
+    "requirements.txt",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "CMakeLists.txt",
+    "Makefile",
+    "tsconfig.json",
+    "deno.json",
+    "composer.json",
+    "Gemfile",
+    "pubspec.yaml",
+    "Package.swift",
+];
+
+const WORKSPACE_RULE_FILES: &[&str] = &["AGENTS.md", "GEMINI.md", "CLAUDE.md"];
+const WORKSPACE_RULE_DIRS: &[&str] = &[".agent/rules", ".agents/rules", ".gemini/rules"];
+
+const HARDENED_GIT_ARGS: &[&str] = &[
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "gpg.program=false",
+    "-c",
+    "gpg.openpgp.program=false",
+    "-c",
+    "gpg.ssh.program=false",
+    "-c",
+    "gpg.x509.program=false",
+    "--no-pager",
+];
+
+/// Entry point invoked by `omp-toolkit session-start`.
+/// Always returns a valid Antigravity hook JSON object (`{}` on empty/error).
+pub async fn run_hook(cli_root: Option<PathBuf>) -> Value {
+    let raw = read_stdin_bounded(Duration::from_millis(STDIN_TIMEOUT_MS));
+    build_hook_response_from_json(&raw, cli_root.as_deref()).await
+}
+
+/// Pure testable entry point from raw stdin JSON + optional CLI `--root` fallback.
+pub async fn build_hook_response_from_json(raw_stdin: &str, cli_root: Option<&Path>) -> Value {
+    let payload: Value = if raw_stdin.trim().is_empty() {
+        Value::Object(Default::default())
+    } else {
+        match serde_json::from_str::<Value>(raw_stdin.trim()) {
+            Ok(v) if v.is_object() => v,
+            _ => return json!({}),
+        }
+    };
+
+    let Some(workspace) = resolve_workspace(&payload, cli_root) else {
+        return json!({});
+    };
+    let Some(snapshot) = build_workspace_snapshot(&workspace).await else {
+        return json!({});
+    };
+
+    json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": snapshot
+                }
+            }
+        ]
+    })
+}
+
+fn read_stdin_bounded(limit: Duration) -> String {
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdin.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remain = MAX_STDIN_BYTES.saturating_sub(buf.len());
+                    if remain == 0 {
+                        break;
+                    }
+                    let take = n.min(remain);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if is_complete_json_object(&buf) {
+                        break;
+                    }
+                    if buf.len() >= MAX_STDIN_BYTES {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    rx.recv_timeout(limit).unwrap_or_default()
+}
+
+fn is_complete_json_object(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .collect::<Vec<u8>>();
+    let end = trimmed
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if end < 2 || trimmed[0] != b'{' || trimmed[end - 1] != b'}' {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&trimmed[..end])
+        .map(|v| v.is_object())
+        .unwrap_or(false)
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let raw = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let raw = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
+    raw.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = resolve_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = resolve_home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn is_home_or_fs_root(path: &Path) -> bool {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if canon.parent().is_none() {
+        return true;
+    }
+    if let Some(home) = resolve_home_dir() {
+        let canon_home = home.canonicalize().unwrap_or(home);
+        if canon == canon_home {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_plugin_install_dir(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.gemini/config/plugins/")
+        || norm.contains("/.gemini/antigravity/plugins/")
+        || norm.contains("/.agents/plugins/")
+}
+
+fn collect_explicit_workspaces(payload: &Value) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for key in [
+        "workspacePaths",
+        "workspace_paths",
+        "workspaceRoots",
+        "workspace_roots",
+    ] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str()
+                    && !s.trim().is_empty()
+                {
+                    let p = expand_tilde(s);
+                    if p.is_absolute() && p.is_dir() {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_workspace(payload: &Value, cli_root: Option<&Path>) -> Option<PathBuf> {
+    let explicit = collect_explicit_workspaces(payload);
+    let non_home_explicit: Vec<PathBuf> = explicit
+        .iter()
+        .filter(|p| !is_home_or_fs_root(p))
+        .cloned()
+        .collect();
+    let primary = non_home_explicit
+        .first()
+        .or_else(|| explicit.first())
+        .cloned();
+    let primary_is_home = primary.as_deref().is_some_and(is_home_or_fs_root);
+
+    let valid_cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(expand_tilde)
+        .filter(|p| p.is_absolute() && p.is_dir() && !is_plugin_install_dir(p));
+
+    let chosen = match (primary, valid_cwd) {
+        (Some(p), Some(cwd)) => {
+            if is_home_or_fs_root(&cwd) {
+                Some(p)
+            } else if primary_is_home {
+                Some(cwd)
+            } else {
+                let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+                let inside_explicit = non_home_explicit.iter().any(|r| {
+                    let cr = r.canonicalize().unwrap_or_else(|_| r.clone());
+                    canon_cwd.starts_with(&cr)
+                });
+                if inside_explicit { Some(cwd) } else { Some(p) }
+            }
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(cwd)) => Some(cwd),
+        (None, None) => cli_root.filter(|p| p.is_dir()).map(Path::to_path_buf),
+    }?;
+
+    Some(chosen)
+}
+
+/// Build a compact startup snapshot (<= 1500 UTF-8 bytes) for `workspace_dir`.
+pub async fn build_workspace_snapshot(workspace_dir: &Path) -> Option<String> {
+    if !workspace_dir.is_dir() {
+        return None;
+    }
+    let is_home_root = is_home_or_fs_root(workspace_dir);
+    let header = format!(
+        "[omp-toolkit startup snapshot] Workspace: {}",
+        workspace_dir.display()
+    );
+
+    let git_summary = collect_git_summary(workspace_dir).await;
+    let project_summary = if is_home_root {
+        None
+    } else {
+        collect_project_markers(workspace_dir)
+    };
+    let layout_summary = if is_home_root {
+        None
+    } else {
+        collect_two_level_layout(workspace_dir)
+    };
+    let rule_notice = if is_home_root {
+        None
+    } else {
+        detect_oversized_rule_notice(workspace_dir)
+    };
+
+    let mut body_sections: Vec<String> = Vec::new();
+    if let Some(g) = git_summary {
+        body_sections.push(g);
+    }
+    if let Some(p) = project_summary {
+        body_sections.push(p);
+    }
+    if let Some(l) = layout_summary {
+        body_sections.push(l);
+    }
+
+    if body_sections.is_empty() && rule_notice.is_none() {
+        return None;
+    }
+
+    let mut parts = vec![header];
+    parts.extend(body_sections);
+    let base = parts.join("\n");
+
+    let combined = match &rule_notice {
+        Some(notice) => format!("{base}\n{notice}"),
+        None => base.clone(),
+    };
+    if combined.len() <= MAX_SNAPSHOT_BYTES {
+        return Some(combined);
+    }
+
+    if let Some(notice) = rule_notice {
+        let reserved = notice.len() + 1;
+        if MAX_SNAPSHOT_BYTES > reserved + 64 {
+            let capped_base = fit_to_bytes(&base, MAX_SNAPSHOT_BYTES - reserved, "... [snapshot capped]");
+            let res = format!("{capped_base}\n{notice}");
+            if res.len() <= MAX_SNAPSHOT_BYTES {
+                return Some(res);
+            }
+        }
+    }
+
+    Some(fit_to_bytes(&combined, MAX_SNAPSHOT_BYTES, "... [snapshot capped]"))
+}
+
+fn fit_to_bytes(text: &str, limit: usize, marker: &str) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    if limit <= marker.len() + 2 {
+        return slice_utf8(text, limit).to_owned();
+    }
+    let body_budget = limit - marker.len() - 1;
+    let mut trimmed = slice_utf8(text, body_budget);
+    if let Some(nl) = trimmed.rfind('\n')
+        && nl >= (body_budget * 5) / 10
+    {
+        trimmed = &trimmed[..nl];
+    }
+    let out = format!("{trimmed}\n{marker}");
+    if out.len() <= limit {
+        out
+    } else {
+        slice_utf8(&out, limit).to_owned()
+    }
+}
+
+async fn run_git(workspace_dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(HARDENED_GIT_ARGS)
+        .arg("-C")
+        .arg(workspace_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
+    let out = timeout(Duration::from_millis(GIT_TIMEOUT_MS), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+async fn collect_git_summary(workspace_dir: &Path) -> Option<String> {
+    let branch_raw = run_git(workspace_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let branch_trimmed = branch_raw.trim();
+    let branch_label = if branch_trimmed == "HEAD" || branch_trimmed.is_empty() {
+        let sha = run_git(workspace_dir, &["rev-parse", "--short", "HEAD"])
+            .await
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "detached".to_owned());
+        format!("detached `{sha}`")
+    } else {
+        format!("branch `{branch_trimmed}`")
+    };
+
+    let mut lines = vec![format!("Git: {branch_label}")];
+
+    if let Some(status_raw) = run_git(workspace_dir, &["status", "--porcelain=v1"]).await {
+        let entries: Vec<String> = status_raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_owned())
+            .collect();
+        if entries.is_empty() {
+            lines.push("Status: clean".to_owned());
+        } else {
+            let shown: Vec<&str> = entries.iter().take(8).map(String::as_str).collect();
+            let extra = entries.len().saturating_sub(shown.len());
+            if extra > 0 {
+                lines.push(format!(
+                    "Modified ({}): {} (+{extra} more)",
+                    entries.len(),
+                    shown.join(", ")
+                ));
+            } else {
+                lines.push(format!("Modified ({}): {}", entries.len(), shown.join(", ")));
+            }
+        }
+    }
+
+    if let Some(log_raw) = run_git(workspace_dir, &["log", "-n", "3", "--oneline"]).await {
+        let commits: Vec<&str> = log_raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect();
+        if !commits.is_empty() {
+            lines.push("Recent commits:".to_owned());
+            for c in commits {
+                let capped = slice_utf8(c, 72);
+                lines.push(format!("  - {capped}"));
+            }
+        }
+    }
+
+    Some(lines.join("\n"))
+}
+
+fn collect_project_markers(workspace_dir: &Path) -> Option<String> {
+    let mut found = Vec::new();
+    for marker in PROJECT_MARKERS {
+        if workspace_dir.join(marker).is_file() {
+            found.push(*marker);
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Project:".to_owned()];
+    for m in found.into_iter().take(6) {
+        lines.push(format!("  - {m}"));
+    }
+    Some(lines.join("\n"))
+}
+
+fn collect_two_level_layout(workspace_dir: &Path) -> Option<String> {
+    let read_dir = fs::read_dir(workspace_dir).ok()?;
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            dirs.push((name, entry.path()));
+        } else if ft.is_file() {
+            files.push(name);
+        }
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort();
+
+    if dirs.is_empty() && files.is_empty() {
+        return None;
+    }
+
+    let mut lines = vec!["Layout (2 levels):".to_owned()];
+    let mut count = 0usize;
+    for (dir_name, dir_path) in &dirs {
+        if count >= 20 {
+            break;
+        }
+        count += 1;
+        let mut children = Vec::new();
+        if let Ok(sub_rd) = fs::read_dir(dir_path) {
+            for sub in sub_rd.flatten() {
+                let sub_name = sub.file_name().to_string_lossy().into_owned();
+                let Ok(sub_ft) = sub.file_type() else {
+                    continue;
+                };
+                if sub_ft.is_dir() {
+                    if IGNORED_DIRS.contains(&sub_name.as_str()) {
+                        continue;
+                    }
+                    children.push(format!("{sub_name}/"));
+                } else {
+                    children.push(sub_name);
+                }
+            }
+        }
+        children.sort();
+        if children.is_empty() {
+            lines.push(format!("  {dir_name}/"));
+        } else {
+            let shown: Vec<&str> = children.iter().take(6).map(String::as_str).collect();
+            let extra = children.len().saturating_sub(shown.len());
+            if extra > 0 {
+                lines.push(format!("  {dir_name}/ ({}, +{extra})", shown.join(", ")));
+            } else {
+                lines.push(format!("  {dir_name}/ ({})", shown.join(", ")));
+            }
+        }
+    }
+    for f in &files {
+        if count >= 20 {
+            break;
+        }
+        count += 1;
+        lines.push(format!("  {f}"));
+    }
+
+    Some(lines.join("\n"))
+}
+
+fn detect_oversized_rule_notice(workspace_dir: &Path) -> Option<String> {
+    let mut candidates: Vec<String> = WORKSPACE_RULE_FILES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+
+    for rel_dir in WORKSPACE_RULE_DIRS {
+        let dir = workspace_dir.join(rel_dir);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut md_files: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let ft = e.file_type().ok()?;
+                    if !ft.is_file() {
+                        return None;
+                    }
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.to_ascii_lowercase()
+                        .ends_with(".md")
+                        .then(|| format!("{rel_dir}/{name}"))
+                })
+                .collect();
+            md_files.sort();
+            candidates.extend(md_files.into_iter().take(16));
+        }
+    }
+
+    let mut oversized: Vec<(String, u64)> = Vec::new();
+    for rel in candidates {
+        if let Ok(meta) = fs::metadata(workspace_dir.join(&rel))
+            && meta.is_file()
+            && meta.len() > ANTIGRAVITY_RULE_MAX_BYTES
+        {
+            oversized.push((rel, meta.len()));
+        }
+    }
+    if oversized.is_empty() {
+        return None;
+    }
+    oversized.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let (top_path, top_bytes) = &oversized[0];
+    let size_kb = (*top_bytes as f64) / 1024.0;
+    let extra = if oversized.len() > 1 {
+        format!(" (+{} more)", oversized.len() - 1)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "[omp-toolkit rule-limit] {top_path} is {size_kb:.1}KB (>24KB Antigravity cap{extra}; tail may be truncated — read via read_file if needed)."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as StdCommand;
+
+    #[tokio::test]
+    async fn resolves_workspace_and_builds_bounded_snapshot_with_rule_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(ws.join("AGENTS.md"), "a".repeat(25_500)).unwrap();
+
+        // Initialize a minimal git repo so git summary is populated
+        let _ = StdCommand::new("git").arg("init").current_dir(&ws).output();
+        let _ = StdCommand::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&ws)
+            .output();
+        let _ = StdCommand::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&ws)
+            .output();
+        let _ = StdCommand::new("git")
+            .args(["add", "Cargo.toml"])
+            .current_dir(&ws)
+            .output();
+        let _ = StdCommand::new("git")
+            .args(["commit", "-m", "initial commit"])
+            .current_dir(&ws)
+            .output();
+
+        let payload = json!({
+            "workspacePaths": [ws],
+            "cwd": "/tmp"
+        });
+        let resp = build_hook_response_from_json(&payload.to_string(), None).await;
+        let msg = resp["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("systemMessage present");
+        assert!(msg.contains("[omp-toolkit startup snapshot]"), "{msg}");
+        assert!(msg.contains("Cargo.toml"), "{msg}");
+        assert!(msg.contains("src/"), "{msg}");
+        assert!(msg.contains("[omp-toolkit rule-limit] AGENTS.md"), "{msg}");
+        assert!(msg.len() <= MAX_SNAPSHOT_BYTES, "len {} > {MAX_SNAPSHOT_BYTES}", msg.len());
+    }
+
+    #[tokio::test]
+    async fn ignores_plugin_dir_cwd_and_handles_invalid_json_safely() {
+        let bad = build_hook_response_from_json("not-json", None).await;
+        assert_eq!(bad, json!({}));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        fs::write(ws.join("package.json"), "{}").unwrap();
+
+        let plugin_cwd = ws.join(".gemini/config/plugins/omp-toolkit");
+        fs::create_dir_all(&plugin_cwd).unwrap();
+        let payload = json!({
+            "workspacePaths": [ws],
+            "cwd": plugin_cwd,
+        });
+        let resolved = resolve_workspace(&payload, None).unwrap();
+        assert_eq!(resolved, ws);
+    }
+}

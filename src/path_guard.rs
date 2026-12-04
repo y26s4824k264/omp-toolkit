@@ -106,6 +106,76 @@ pub fn resolve_new_path_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
     Ok(final_path)
 }
 
+/// Resolve a destination path inside `root` whose parent directories and leaf file
+/// may not exist yet (for `batch_edit` create mode). Does not touch disk.
+pub fn resolve_creatable_path_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        root.join(input)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                ensure!(
+                    normalized.pop(),
+                    "destination escapes filesystem root: {}",
+                    input.display()
+                );
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let file_name = normalized
+        .file_name()
+        .with_context(|| format!("destination missing file name: {}", input.display()))?
+        .to_os_string();
+    let parent = normalized
+        .parent()
+        .with_context(|| format!("invalid destination path: {}", input.display()))?;
+
+    let mut cur = parent.to_path_buf();
+    let mut missing_tail = Vec::new();
+    while !cur.exists() {
+        let seg = cur
+            .file_name()
+            .with_context(|| format!("destination ancestor does not exist: {}", input.display()))?
+            .to_os_string();
+        missing_tail.push(seg);
+        cur = cur
+            .parent()
+            .with_context(|| format!("destination escapes filesystem root: {}", input.display()))?
+            .to_path_buf();
+    }
+    ensure!(
+        cur.is_dir(),
+        "destination parent is not a directory: {}",
+        cur.display()
+    );
+    let canonical_ancestor = cur
+        .canonicalize()
+        .with_context(|| format!("resolve destination ancestor {}", cur.display()))?;
+    ensure!(
+        canonical_ancestor.starts_with(root),
+        "destination escapes project root: {}",
+        input.display()
+    );
+
+    let mut final_path = canonical_ancestor;
+    for seg in missing_tail.into_iter().rev() {
+        final_path.push(seg);
+    }
+    final_path.push(file_name);
+    ensure!(
+        !contains_git_dir(&final_path, root),
+        "cannot write into .git directory: {}",
+        input.display()
+    );
+    Ok(final_path)
+}
+
 /// Format a path relative to `root` with forward slashes for display & patches.
 pub fn display_relative(root: &Path, absolute: &Path) -> String {
     let rel = absolute.strip_prefix(root).unwrap_or(absolute);
@@ -398,5 +468,19 @@ mod tests {
             err.to_string().contains("refusing to use filesystem root"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_creatable_path_allows_nested_new_dirs_and_blocks_escapes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = resolve_root(tmp.path())?;
+        let nested = resolve_creatable_path_in_root(&root, Path::new("a/b/c/new_file.txt"))?;
+        assert_eq!(nested, root.join("a/b/c/new_file.txt"));
+        assert!(!root.join("a").exists(), "must not create directories on disk");
+
+        assert!(resolve_creatable_path_in_root(&root, Path::new("../outside.txt")).is_err());
+        assert!(resolve_creatable_path_in_root(&root, Path::new(".git/config")).is_err());
+        assert!(resolve_creatable_path_in_root(&root, Path::new("sub/.git/hooks/pre-commit")).is_err());
+        Ok(())
     }
 }

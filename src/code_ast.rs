@@ -849,6 +849,25 @@ mod tests {
         assert_eq!(vue_outline["items"][0]["name"], "load");
         assert_eq!(vue_outline["items"][0]["start_line"], 7);
         assert_eq!(vue_outline["sections"].as_array().unwrap().len(), 2);
+
+        // 7. TS JSDoc comment block_line penetrates into the documented declaration (#16360)
+        fs::write(
+            root.join("src/doc.ts"),
+            "/**\n * Computes total.\n */\nexport function calc(a: number): number {\n  return a * 2;\n}\n",
+        )?;
+        let doc_block = code_summary(SummaryInput {
+            root: root.clone(),
+            file: PathBuf::from("src/doc.ts"),
+            lang: None,
+            block_line: Some(1),
+            unfold_until_lines: None,
+            unfold_limit_lines: None,
+            min_body_lines: None,
+            min_comment_lines: None,
+            compact: Some(true),
+        })?;
+        assert!(doc_block.contains("L1-L6"), "{doc_block}");
+        assert!(doc_block.contains("return a * 2;"), "{doc_block}");
         Ok(())
     }
 }

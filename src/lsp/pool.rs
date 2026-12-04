@@ -26,6 +26,8 @@ pub struct ActiveServerInfo {
     pub workspace_root: PathBuf,
     pub idle_secs: u64,
     pub idle_timeout_ms: Option<u64>,
+    pub indexing: bool,
+    pub active_progress: Vec<String>,
 }
 
 struct PooledClient {
@@ -109,18 +111,63 @@ impl LspPool {
 
     /// List currently warm server instances in the pool.
     pub async fn active_servers(&self) -> Vec<ActiveServerInfo> {
-        let mut guard = self.clients.lock().await;
-        guard.retain(|_, entry| !entry.client.is_dead());
-        let now = Instant::now();
-        guard
-            .iter()
-            .map(|(k, entry)| ActiveServerInfo {
-                name: k.server_name.clone(),
-                workspace_root: k.workspace_root.clone(),
-                idle_secs: now.saturating_duration_since(entry.last_used).as_secs(),
-                idle_timeout_ms: entry.idle_timeout.map(|d| d.as_millis() as u64),
-            })
-            .collect()
+        let snapshot: Vec<(PoolKey, Arc<LspClient>, u64, Option<u64>)> = {
+            let mut guard = self.clients.lock().await;
+            guard.retain(|_, entry| !entry.client.is_dead());
+            let now = Instant::now();
+            guard
+                .iter()
+                .map(|(k, entry)| {
+                    (
+                        k.clone(),
+                        Arc::clone(&entry.client),
+                        now.saturating_duration_since(entry.last_used).as_secs(),
+                        entry.idle_timeout.map(|d| d.as_millis() as u64),
+                    )
+                })
+                .collect()
+        };
+        let mut out = Vec::with_capacity(snapshot.len());
+        for (k, client, idle_secs, idle_timeout_ms) in snapshot {
+            let active_progress = client.active_progress_tokens().await;
+            out.push(ActiveServerInfo {
+                name: k.server_name,
+                workspace_root: k.workspace_root,
+                idle_secs,
+                idle_timeout_ms,
+                indexing: !active_progress.is_empty(),
+                active_progress,
+            });
+        }
+        out
+    }
+
+    /// Shut down warm servers associated with `root` so the next request restarts them cleanly
+    /// (useful after branch switches, dependency installs, or TypeScript/Volar drift).
+    pub async fn reload_root(&self, root: &std::path::Path) -> usize {
+        let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let clients: Vec<Arc<LspClient>> = {
+            let mut guard = self.clients.lock().await;
+            let keys: Vec<PoolKey> = guard
+                .keys()
+                .filter(|k| {
+                    let ws = k
+                        .workspace_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| k.workspace_root.clone());
+                    ws == target || ws.starts_with(&target) || target.starts_with(&ws)
+                })
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k).map(|entry| entry.client))
+                .collect()
+        };
+        let count = clients.len();
+        for client in clients {
+            client.shutdown().await;
+        }
+        count
     }
 
     /// Shut down dead or idle-expired language servers without holding the pool lock across I/O.

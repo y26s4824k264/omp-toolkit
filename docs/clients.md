@@ -6,7 +6,7 @@
 
 | Client | `--client` ID | Integration Type | Target Path / Command | Auto-detected by `auto` |
 | --- | --- | --- | --- | --- |
-| **Google Antigravity (AGY)** | `antigravity` *(recommended)* | Native toggleable plugin (`plugin.json` + `mcp_config.json` + progressive `SKILL.md`) | `~/.gemini/config/plugins/omp-toolkit/` | Yes |
+| **Google Antigravity (AGY)** | `antigravity` *(recommended)* | Native toggleable plugin (`plugin.json` + 8-tool eager `mcp_config.json` + `SessionStart` `hooks.json` + `rules/AGENTS.md` + progressive `SKILL.md`) | `~/.gemini/config/plugins/omp-toolkit/` | Yes |
 | **Google Antigravity (MCP only)** | `antigravity-mcp` | Global Stdio MCP | `~/.gemini/config/mcp_config.json` | No *(explicit)* |
 | **WorkBuddy (Tencent)** | `workbuddy` | User Stdio MCP (`type: stdio`) | `~/.workbuddy-ai/mcp.json` (if `~/.workbuddy-ai` exists) else shared `~/.codebuddy/.mcp.json` | Yes |
 | **CodeBuddy (Tencent)** | `codebuddy` | User Stdio MCP (`type: stdio`) | `~/.codebuddy/.mcp.json` (or existing `~/.codebuddy/mcp.json`) | Yes |

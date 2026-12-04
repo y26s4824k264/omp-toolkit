@@ -376,18 +376,34 @@ impl LspClient {
         self.open_docs.lock().await.get(uri).map(|d| d.version)
     }
 
+    /// Return any active `$/progress` indexing token identifiers currently open on this server.
+    pub async fn active_progress_tokens(&self) -> Vec<String> {
+        let mut tokens: Vec<String> = self
+            .shared
+            .progress_tokens
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        tokens.sort();
+        tokens
+    }
+
     /// Wait for any active `$/progress` indexing tasks to complete up to `budget`.
-    pub async fn wait_for_index(&self, budget: Duration) {
+    /// Returns `true` if indexing finished (or no indexing is active), `false` if `budget`
+    /// elapsed while progress tasks are still open.
+    pub async fn wait_for_index(&self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         loop {
             if self.is_dead() {
-                return;
+                return true;
             }
             if self.shared.progress_tokens.lock().await.is_empty() {
-                return;
+                return true;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return;
+                return self.shared.progress_tokens.lock().await.is_empty();
             };
             let _ = timeout(remaining.min(Duration::from_millis(120)), self.shared.progress_notify.notified()).await;
         }

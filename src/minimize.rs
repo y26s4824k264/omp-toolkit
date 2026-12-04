@@ -1,10 +1,11 @@
-//! Command-aware CLI output minimizer built directly on `omp-minimizer`
-//! (extracted from Oh My Pi's `omp-shell` without bundling the 38k-line bash engine).
+//! Command-aware CLI output minimizer backed directly by `omp-shell::minimizer`
+//! (Oh My Pi v19.4.3's full Bash-syntax-aware output minimizer with 20+ Rust filters
+//! and 67 TOML pipelines).
 
 use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
-use omp_minimizer::{MinimizerConfig, apply_with_min_chars};
+use omp_shell::minimizer::{MinimizerConfig, MinimizerOutput, apply};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,13 +46,18 @@ pub fn minimize_output(input: MinimizeInput) -> Result<Value> {
         _ => anyhow::bail!("provide either `output` text or both `root` and `file`"),
     };
 
-    let config = MinimizerConfig {
-        enabled: true,
-        ..MinimizerConfig::default()
-    };
     let exit_code = input.exit_code.unwrap_or(0);
     let min_chars = input.min_chars.unwrap_or(0);
-    let result = apply_with_min_chars(&input.command, &raw, exit_code, &config, min_chars);
+    let result = if raw.len() < min_chars {
+        MinimizerOutput::passthrough(raw.as_str()).labeled("too-short")
+    } else {
+        let config = MinimizerConfig {
+            enabled: true,
+            ..MinimizerConfig::default()
+        };
+        apply(&input.command, &raw, exit_code, &config)
+    };
+
     let saved_bytes = result.bytes_saved();
     let saved_percent = if result.input_bytes > 0 {
         (saved_bytes as f64 / result.input_bytes as f64) * 100.0

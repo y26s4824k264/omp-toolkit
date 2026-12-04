@@ -1,10 +1,10 @@
 [package]
 name = "omp-toolkit"
-version = "1.0.0"
+version = "2.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Lean, native MCP & CLI extraction of Oh My Pi's core code intelligence (AST, LSP, DAP, output minimizer)"
+description = "Full-power native MCP & CLI extraction of Oh My Pi's core engines (AST, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, output minimizer, Git conflicts)"
 repository = "https://github.com/y26s4824k264/omp-toolkit"
 
 [lib]
@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+flume.workspace = true
 futures.workspace = true
 globset.workspace = true
 libc.workspace = true
@@ -30,8 +31,11 @@ tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 omp-ast.workspace = true
+omp-builtins.workspace = true
 omp-diff.workspace = true
-omp-minimizer.workspace = true
+omp-iso.workspace = true
+omp-shell.workspace = true
+omp-vcs.workspace = true
 omp-vfs.workspace = true
 omp-xfs.workspace = true
 
@@ -42,12 +46,25 @@ windows-sys.workspace = true
 workspace = true
 
 [workspace]
-members = ["crates/ast", "crates/diff", "crates/minimizer", "crates/vfs", "crates/xfs"]
-exclude = ["crates/vendor/grep-searcher", "crates/vendor/tree-sitter-go"]
+members = [
+    "crates/ast",
+    "crates/builtins",
+    "crates/diff",
+    "crates/iso",
+    "crates/shell",
+    "crates/vcs",
+    "crates/vfs",
+    "crates/xfs",
+    "crates/vendor/grep-searcher",
+    "crates/vendor/jaq-core",
+    "crates/vendor/jaq-json",
+    "crates/vendor/jaq-std",
+    "crates/vendor/tree-sitter-go",
+]
 resolver = "3"
 
 [workspace.package]
-version = "19.1.0"
+version = "19.4.3"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
@@ -57,56 +74,122 @@ repository = "https://github.com/can1357/oh-my-pi"
 
 [patch.crates-io]
 grep-searcher = { path = "crates/vendor/grep-searcher" }
+jaq-core = { path = "crates/vendor/jaq-core" }
+jaq-json = { path = "crates/vendor/jaq-json" }
+jaq-std = { path = "crates/vendor/jaq-std" }
 tree-sitter-go = { path = "crates/vendor/tree-sitter-go" }
 
 [profile.release]
+opt-level = 3
 lto = "thin"
 strip = true
 codegen-units = 1
+panic = "unwind"
+
+[profile.dev.package.omp-shell]
+opt-level = 1
 
 [workspace.lints]
 
 [workspace.dependencies]
 omp-ast = { path = "crates/ast", default-features = false }
+omp-builtins = { path = "crates/builtins" }
 omp-diff = { path = "crates/diff" }
-omp-minimizer = { path = "crates/minimizer" }
-omp-xfs = { path = "crates/xfs" }
+omp-iso = { path = "crates/iso" }
+omp-shell = { path = "crates/shell" }
+omp-vcs = { path = "crates/vcs" }
 omp-vfs = { path = "crates/vfs" }
-hashbrown = "0.17.1"
+omp-xfs = { path = "crates/xfs" }
+
+# Shell engine & coreutils dependencies (aligned with Oh My Pi v19.4.3)
+blake3 = { version = "=1.8.7", features = ["rayon"] }
+bstr = { version = "1.14.0", features = ["serde"] }
+encoding_rs = "0.8.44"
+hashbrown = "0.17.2"
+jiff = "0.2.46"
+libm = "0.2.16"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+strum = { version = "0.28.0", features = ["derive"] }
 tempfile = "3.27.0"
+
+# Async & concurrency
 async-trait = "0.1"
 futures = "0.3"
 parking_lot = "0.12.5"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["full"] }
 flume = "0.12"
+
+# Serialization & compression
+base64 = "0.23"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-toml = "1.1"
+toml = "1.2"
+zstd = "0.14"
+
+# Errors, CLI & parsing
 anyhow = "1.0"
+thiserror = "2"
+bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 regex = "1"
+fancy-regex = "0.19"
 phf = { version = "0.14", features = ["macros"] }
+smallvec = { version = "1.16.6", features = ["serde", "write", "union", "const_new"] }
 xxhash-rust = { version = "0.8", features = ["xxh64", "xxh32"] }
+
+# Platform
 libc = "0.2.191"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_ProjectedFileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_IO",
-    "Win32_System_Kernel",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
 ] }
-globset = "0.4"
+winreg = "0.56"
+
+# Search & walking
+globset = "0.4.22"
 grep-matcher = "0.1"
-grep-pcre2 = "0.1"
+pcre2-sys = "0.2.10"
 grep-regex = "0.1"
 grep-searcher = "0.1"
-ignore = "0.4"
-xutf = "2.3"
-ast-grep-core = { version = "0.39", default-features = false, features = ["tree-sitter"] }
-tree-sitter = "0.25"
+ignore = "0.4.35"
+xutf = "2.4"
+
+# Version control (in-process git + jujutsu for omp-vcs / omp-shell)
+gix = { version = "0.90", default-features = false, features = [
+    "attributes",
+    "blob-diff",
+    "dirwalk",
+    "excludes",
+    "index",
+    "max-performance",
+    "merge",
+    "revision",
+    "sha1",
+    "sha256",
+    "status",
+    "worktree-mutation",
+] }
+jj-lib = { version = "0.47", default-features = false, features = ["git"] }
+
+# AST & Tree-sitter
+ast-grep-core = { version = "0.41", default-features = false, features = ["tree-sitter"] }
+tree-sitter = "0.26"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"

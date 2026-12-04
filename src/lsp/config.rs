@@ -72,6 +72,27 @@ struct ProjectOverrideFile {
     servers: BTreeMap<String, Value>,
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Whether repository-local `.omp/lsp.json` / `.lsp.json` / `lsp.json` overrides are disabled
+/// via `OMP_LSP_DISABLE_PROJECT_CONFIG=1` (security guard for untrusted repositories).
+pub fn project_config_disabled() -> bool {
+    env_flag_enabled("OMP_LSP_DISABLE_PROJECT_CONFIG")
+}
+
+/// Whether project-local language server binaries (`node_modules/.bin`, relative commands)
+/// are disabled via `OMP_LSP_DISABLE_LOCAL_BINARIES=1`.
+pub fn local_binaries_disabled() -> bool {
+    env_flag_enabled("OMP_LSP_DISABLE_LOCAL_BINARIES")
+}
+
 /// Resolve the idle shutdown timeout for warm LSP servers under `root`.
 ///
 /// Defaults to 15 minutes (`DEFAULT_IDLE_TIMEOUT_MS`), overridable via
@@ -92,17 +113,19 @@ fn load_idle_timeout_with_env(
     {
         timeout_ms = parsed;
     }
-    for rel in [".omp/lsp.json", ".lsp.json", "lsp.json"] {
-        let path = root.join(rel);
-        if !path.is_file() {
-            continue;
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("read LSP config {}", path.display()))?;
-        let parsed: ProjectOverrideFile = serde_json::from_str(&raw)
-            .with_context(|| format!("parse LSP config {}", path.display()))?;
-        if let Some(ms) = parsed.idle_timeout_ms {
-            timeout_ms = ms;
+    if !project_config_disabled() {
+        for rel in [".omp/lsp.json", ".lsp.json", "lsp.json"] {
+            let path = root.join(rel);
+            if !path.is_file() {
+                continue;
+            }
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("read LSP config {}", path.display()))?;
+            let parsed: ProjectOverrideFile = serde_json::from_str(&raw)
+                .with_context(|| format!("parse LSP config {}", path.display()))?;
+            if let Some(ms) = parsed.idle_timeout_ms {
+                timeout_ms = ms;
+            }
         }
     }
     Ok(if timeout_ms == 0 {
@@ -137,24 +160,26 @@ pub fn load_definitions(root: &Path) -> Result<Vec<ServerDef>> {
         );
     }
 
-    for rel in [".omp/lsp.json", ".lsp.json", "lsp.json"] {
-        let path = root.join(rel);
-        if !path.is_file() {
-            continue;
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("read LSP config {}", path.display()))?;
-        let parsed: ProjectOverrideFile = serde_json::from_str(&raw)
-            .with_context(|| format!("parse LSP config {}", path.display()))?;
-        for (name, override_val) in parsed.servers {
-            let mut merged = map
-                .get(&name)
-                .and_then(|existing| serde_json::to_value(existing).ok())
-                .unwrap_or_else(|| Value::Object(Map::new()));
-            merge_json_value(&mut merged, override_val);
-            let cfg: RawServerConfig = serde_json::from_value(merged)
-                .with_context(|| format!("invalid server override '{name}' in {}", path.display()))?;
-            map.insert(name, cfg);
+    if !project_config_disabled() {
+        for rel in [".omp/lsp.json", ".lsp.json", "lsp.json"] {
+            let path = root.join(rel);
+            if !path.is_file() {
+                continue;
+            }
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("read LSP config {}", path.display()))?;
+            let parsed: ProjectOverrideFile = serde_json::from_str(&raw)
+                .with_context(|| format!("parse LSP config {}", path.display()))?;
+            for (name, override_val) in parsed.servers {
+                let mut merged = map
+                    .get(&name)
+                    .and_then(|existing| serde_json::to_value(existing).ok())
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                merge_json_value(&mut merged, override_val);
+                let cfg: RawServerConfig = serde_json::from_value(merged)
+                    .with_context(|| format!("invalid server override '{name}' in {}", path.display()))?;
+                map.insert(name, cfg);
+            }
         }
     }
 
@@ -223,7 +248,9 @@ pub fn select_servers(
         if marker_idx.is_none() && requires_marker {
             continue;
         }
-        let Some(binary) = resolve_executable(&def.command, &dirs) else {
+        let file_inside_root = file.is_none_or(|f| f.starts_with(root));
+        let allow_local_bins = !local_binaries_disabled() && file_inside_root;
+        let Some(binary) = resolve_executable_with_policy(&def.command, &dirs, allow_local_bins) else {
             continue;
         };
         let workspace_root = marker_idx
@@ -606,20 +633,35 @@ fn marker_exists(dir: &Path, marker: &str) -> bool {
 }
 
 fn resolve_executable(command: &str, ancestor_dirs: &[PathBuf]) -> Option<PathBuf> {
+    resolve_executable_with_policy(command, ancestor_dirs, !local_binaries_disabled())
+}
+
+fn resolve_executable_with_policy(
+    command: &str,
+    ancestor_dirs: &[PathBuf],
+    allow_local_bins: bool,
+) -> Option<PathBuf> {
     let cmd_path = Path::new(command);
     if cmd_path.is_absolute() {
         return is_executable(cmd_path).then(|| cmd_path.to_path_buf());
     }
     if command.contains('/') || command.contains('\\') {
+        if !allow_local_bins {
+            return None;
+        }
         let base = ancestor_dirs.last()?;
         let full = base.join(command);
         return is_executable(&full).then_some(full);
     }
 
-    let mut search_dirs: Vec<PathBuf> = ancestor_dirs
-        .iter()
-        .map(|d| d.join("node_modules").join(".bin"))
-        .collect();
+    let mut search_dirs: Vec<PathBuf> = if allow_local_bins {
+        ancestor_dirs
+            .iter()
+            .map(|d| d.join("node_modules").join(".bin"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(path_env) = env::var_os("PATH") {
         search_dirs.extend(env::split_paths(&path_env));
     }
