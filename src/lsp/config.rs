@@ -648,6 +648,50 @@ fn marker_exists(dir: &Path, marker: &str) -> bool {
         .any(|entry| entry.file_name().to_str().is_some_and(|n| matcher.is_match(n)))
 }
 
+/// Returns `true` when a language server definition targets Python source files.
+pub fn is_python_server(def: &ServerDef) -> bool {
+    matches!(
+        def.name.as_str(),
+        "pyright" | "basedpyright" | "pylsp" | "ty" | "ruff"
+    ) || def.file_types.iter().any(|ft| {
+        let lower = ft.to_ascii_lowercase();
+        lower == ".py" || lower == ".pyi"
+    })
+}
+
+/// Detect a Python virtual environment (`.venv` or `venv` containing `pyvenv.cfg` and `bin/`/`Scripts/`)
+/// inside `workspace_root`, returning `(venv_dir, bin_dir)`.
+pub fn detect_python_venv(workspace_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    for name in [".venv", "venv"] {
+        let venv = workspace_root.join(name);
+        if !venv.join("pyvenv.cfg").is_file() {
+            continue;
+        }
+        let bin_dir = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+        if bin_dir.is_dir() {
+            return Some((venv, bin_dir));
+        }
+    }
+    None
+}
+
+/// Prepend `bin_dir` ahead of `existing_path`, deduplicating exact matches with `bin_dir`.
+pub fn build_venv_path(
+    bin_dir: &Path,
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut paths = Vec::new();
+    paths.push(bin_dir.to_path_buf());
+    if let Some(existing) = existing_path {
+        for p in env::split_paths(existing) {
+            if p != bin_dir {
+                paths.push(p);
+            }
+        }
+    }
+    env::join_paths(paths).ok()
+}
+
 fn resolve_executable(command: &str, ancestor_dirs: &[PathBuf]) -> Option<PathBuf> {
     resolve_executable_with_policy(command, ancestor_dirs, !local_binaries_disabled())
 }
@@ -670,14 +714,17 @@ fn resolve_executable_with_policy(
         return is_executable(&full).then_some(full);
     }
 
-    let mut search_dirs: Vec<PathBuf> = if allow_local_bins {
-        ancestor_dirs
-            .iter()
-            .map(|d| d.join("node_modules").join(".bin"))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if allow_local_bins {
+        for d in ancestor_dirs {
+            search_dirs.push(d.join("node_modules").join(".bin"));
+        }
+        for d in ancestor_dirs {
+            if let Some((_, bin_dir)) = detect_python_venv(d) {
+                search_dirs.push(bin_dir);
+            }
+        }
+    }
     if let Some(path_env) = env::var_os("PATH") {
         search_dirs.extend(env::split_paths(&path_env));
     }
@@ -862,6 +909,66 @@ mod tests {
 
         fs::write(root.join("lsp.json"), r#"{"idleTimeoutMs": 0}"#)?;
         assert_eq!(load_idle_timeout_with_env(root, Some("45000"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_python_venv_builds_path_and_resolves_bins() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let bin_sub = if cfg!(windows) { "Scripts" } else { "bin" };
+
+        // Ignore `.venv` without `pyvenv.cfg`, fall back to valid `venv`.
+        let invalid_dot_venv = root.join(".venv");
+        fs::create_dir_all(invalid_dot_venv.join(bin_sub))?;
+        let venv = root.join("venv");
+        let venv_bin = venv.join(bin_sub);
+        fs::create_dir_all(&venv_bin)?;
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n")?;
+        assert_eq!(detect_python_venv(&root), Some((venv.clone(), venv_bin.clone())));
+
+        // `.venv` takes priority once valid (`pyvenv.cfg` + `bin`/`Scripts`).
+        let dot_venv_bin = invalid_dot_venv.join(bin_sub);
+        fs::write(invalid_dot_venv.join("pyvenv.cfg"), "home = /usr/bin\n")?;
+        assert_eq!(
+            detect_python_venv(&root),
+            Some((invalid_dot_venv.clone(), dot_venv_bin.clone()))
+        );
+
+        // `build_venv_path` prepends `bin_dir` once without duplication.
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing = format!(
+            "/usr/local/bin{sep}{}{sep}/usr/bin",
+            dot_venv_bin.display()
+        );
+        let built = build_venv_path(&dot_venv_bin, Some(std::ffi::OsStr::new(&existing))).unwrap();
+        let parts: Vec<PathBuf> = env::split_paths(&built).collect();
+        assert_eq!(
+            parts,
+            vec![
+                dot_venv_bin.clone(),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+
+        // `is_python_server` identifies Python servers vs non-Python servers.
+        let defs = load_definitions(&root)?;
+        let pyright = defs.iter().find(|d| d.name == "pyright").unwrap();
+        let gopls = defs.iter().find(|d| d.name == "gopls").unwrap();
+        assert!(is_python_server(pyright));
+        assert!(!is_python_server(gopls));
+
+        // `resolve_executable_with_policy` finds fake binary inside `.venv` when `allow_local_bins = true`,
+        // and skips it when `allow_local_bins = false`.
+        let fake_name = "omp-test-pyright-bin";
+        let expected_bin = create_fake_bin(&dot_venv_bin, fake_name)?;
+        let dirs = vec![root.clone()];
+        assert_eq!(
+            resolve_executable_with_policy(fake_name, &dirs, true),
+            Some(expected_bin)
+        );
+        assert_eq!(resolve_executable_with_policy(fake_name, &dirs, false), None);
         Ok(())
     }
 }

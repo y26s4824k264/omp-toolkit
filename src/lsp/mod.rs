@@ -447,7 +447,10 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             };
             let to_abs = resolve_new_path_in_root(&root, &dest_input)?;
             let to_display = display_relative(&root, &to_abs);
-            ensure!(!to_abs.exists(), "destination already exists: {to_display}");
+            ensure!(
+                std::fs::symlink_metadata(&to_abs).is_err(),
+                "destination already exists: {to_display}"
+            );
 
             let old_uri = path_to_file_uri(&from_abs)?;
             let new_uri = path_to_file_uri(&to_abs)?;
@@ -497,6 +500,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             )?;
             res["servers"] = json!(servers_used);
             if apply {
+                pool.close_path_for_all(&from_abs).await;
                 for client in clients_used {
                     client.close_uri(&old_uri).await;
                     let _ = client

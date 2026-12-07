@@ -127,11 +127,13 @@ pub fn apply_or_preview_workspace_edits(
         }
         if let Some(ref mv) = file_move {
             ensure!(
-                !mv.to_abs.exists(),
+                fs::symlink_metadata(&mv.to_abs).is_err(),
                 "rename destination already exists: {}",
                 mv.to_display
             );
-            if let Some((_, ref after)) = moved_before_after {
+            if let Some((ref before, ref after)) = moved_before_after
+                && before != after
+            {
                 write_atomic(&mv.from_abs, after.as_bytes())?;
             }
             fs::rename(&mv.from_abs, &mv.to_abs).with_context(|| {
@@ -289,6 +291,50 @@ mod tests {
         ];
         let out = apply_text_edits(src, &edits)?;
         assert_eq!(out, "const emoji = \"🙂\"; newName();\nnewName();\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_file_handles_symlinked_ancestors_and_rejects_dangling_target() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let real_ws = tmp.path().join("real_ws");
+        fs::create_dir_all(real_ws.join("src"))?;
+        let link_ws = tmp.path().join("link_ws");
+        symlink(&real_ws, &link_ws)?;
+
+        let root = crate::path_guard::resolve_root(&link_ws)?;
+        let old_file = real_ws.join("src/old_mod.rs");
+        fs::write(&old_file, "pub fn alpha() {}\n")?;
+        let from_abs = crate::path_guard::resolve_file_in_root(&root, Path::new("src/old_mod.rs"))?;
+        let to_abs = crate::path_guard::resolve_new_path_in_root(&root, Path::new("src/new_mod.rs"))?;
+
+        let mv = FileMove {
+            from_abs: from_abs.clone(),
+            to_abs: to_abs.clone(),
+            from_display: "src/old_mod.rs".into(),
+            to_display: "src/new_mod.rs".into(),
+        };
+        let res = apply_or_preview_workspace_edits(&root, BTreeMap::new(), Some(mv), true)?;
+        assert_eq!(res["applied"], true);
+        assert!(!old_file.exists());
+        assert_eq!(fs::read_to_string(&to_abs)?, "pub fn alpha() {}\n");
+
+        // Dangling symlink at destination must be rejected instead of overwritten.
+        let dangling = real_ws.join("src/dangling.rs");
+        symlink(real_ws.join("src/does_not_exist.rs"), &dangling)?;
+        let mv_dangling = FileMove {
+            from_abs: to_abs.clone(),
+            to_abs: crate::path_guard::resolve_new_path_in_root(&root, Path::new("src/dangling.rs"))?,
+            from_display: "src/new_mod.rs".into(),
+            to_display: "src/dangling.rs".into(),
+        };
+        let err = apply_or_preview_workspace_edits(&root, BTreeMap::new(), Some(mv_dangling), true)
+            .expect_err("must reject renaming over dangling symlink");
+        assert!(err.to_string().contains("already exists"), "{err:#}");
+        assert!(to_abs.exists());
         Ok(())
     }
 }

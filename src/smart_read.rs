@@ -229,10 +229,14 @@ fn read_text_file(
     let raw = read_utf8_file(abs, MAX_READ_BYTES)?;
     let (_, without_bom) = strip_bom(&raw);
     let normalized = normalize_to_lf(without_bom);
-    let lines: Vec<&str> = if normalized.is_empty() {
-        Vec::new()
+    let want_raw = selector_is_raw(input.selector.as_deref());
+    let (lines, has_trailing_nl): (Vec<&str>, bool) = if want_raw {
+        split_raw_lines(&normalized)
+    } else if normalized.is_empty() {
+        (Vec::new(), false)
     } else {
-        normalized.split('\n').collect()
+        // Keep `split('\n')` in numbered/hashline mode to match `omp-edit` line numbering.
+        (normalized.split('\n').collect(), normalized.ends_with('\n'))
     };
     let total_lines = lines.len();
 
@@ -248,7 +252,13 @@ fn read_text_file(
     let mut body = String::new();
     for (idx, &(start, end)) in ranges.iter().enumerate() {
         if idx > 0 {
-            body.push_str("...\n");
+            if is_raw {
+                if !body.is_empty() && !body.ends_with('\n') {
+                    body.push('\n');
+                }
+            } else {
+                body.push_str("...\n");
+            }
         }
         if total_lines == 0 || start > end {
             continue;
@@ -258,7 +268,9 @@ fn read_text_file(
             let line = lines[line_no - 1];
             if is_raw {
                 body.push_str(line);
-                body.push('\n');
+                if line_no < total_lines || has_trailing_nl {
+                    body.push('\n');
+                }
             } else {
                 let _ = writeln!(body, "{line_no}:{line}");
             }
@@ -314,10 +326,13 @@ fn read_notebook_file(
     let raw = read_utf8_file(abs, MAX_READ_BYTES)?;
     let projected = notebook_to_editable_text(&raw, display)
         .map_err(|e| anyhow!("{e}"))?;
-    let lines: Vec<&str> = if projected.is_empty() {
-        Vec::new()
+    let want_raw = selector_is_raw(input.selector.as_deref());
+    let (lines, has_trailing_nl): (Vec<&str>, bool) = if want_raw {
+        split_raw_lines(&projected)
+    } else if projected.is_empty() {
+        (Vec::new(), false)
     } else {
-        projected.split('\n').collect()
+        (projected.split('\n').collect(), projected.ends_with('\n'))
     };
     let total_lines = lines.len();
     let (ranges, is_raw, capped_notice) = resolve_requested_ranges(
@@ -332,14 +347,25 @@ fn read_notebook_file(
     let mut body = String::new();
     for (idx, &(start, end)) in ranges.iter().enumerate() {
         if idx > 0 {
-            body.push_str("...\n");
+            if is_raw {
+                if !body.is_empty() && !body.ends_with('\n') {
+                    body.push('\n');
+                }
+            } else {
+                body.push_str("...\n");
+            }
+        }
+        if total_lines == 0 || start > end {
+            continue;
         }
         for line_no in start..=end {
             seen_lines.push(line_no as u32);
             let line = lines[line_no - 1];
             if is_raw {
                 body.push_str(line);
-                body.push('\n');
+                if line_no < total_lines || has_trailing_nl {
+                    body.push('\n');
+                }
             } else {
                 let _ = writeln!(body, "{line_no}:{line}");
             }
@@ -367,7 +393,7 @@ fn read_notebook_file(
 
     if let Some(ledger) = ledger {
         let view_key = format!(
-            "smart_read:ipynb:sel={:?}:start={:?}:end={:?}:hl={use_hashline}",
+            "smart_read:ipynb:sel={:?}:start={:?}:end={:?}:hl={use_hashline}:raw={is_raw}",
             input.selector, input.start_line, input.end_line
         );
         return Ok(ledger
@@ -934,39 +960,9 @@ fn parse_json_or_jsonl(raw: &str, display: &str) -> Result<Vec<Val>> {
 
 pub type ResolvedRanges = (Vec<(usize, usize)>, bool, Option<String>);
 
-/// Parse OMP-style multi-range / tail line selectors (e.g. `"1-40,120-160,-20"`, `"-50"`, `"10-25:raw"`).
-pub fn resolve_requested_ranges(
-    selector: Option<&str>,
-    start_line: Option<usize>,
-    end_line: Option<usize>,
-    total_lines: usize,
-) -> Result<ResolvedRanges> {
-    if total_lines == 0 {
-        return Ok((Vec::new(), false, None));
-    }
-    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
-        let (ranges, is_raw) = parse_line_ranges(sel, total_lines)?;
-        return Ok((ranges, is_raw, None));
-    }
-    if start_line.is_some() || end_line.is_some() {
-        let s = start_line.unwrap_or(1).max(1).min(total_lines);
-        let e = end_line.unwrap_or(total_lines).max(s).min(total_lines);
-        return Ok((vec![(s, e)], false, None));
-    }
-    if total_lines > DEFAULT_TEXT_LINE_LIMIT {
-        let note = format!(
-            "... [showing lines 1-{DEFAULT_TEXT_LINE_LIMIT} of {total_lines}; pass selector (e.g. \"{}-{total_lines}\" or \"-50\") or use code_summary/code_outline]\n",
-            DEFAULT_TEXT_LINE_LIMIT + 1
-        );
-        return Ok((vec![(1, DEFAULT_TEXT_LINE_LIMIT)], false, Some(note)));
-    }
-    Ok((vec![(1, total_lines)], false, None))
-}
-
-/// Parse comma-separated ranges & tail specs (`N`, `N-M`, `-N`) plus optional `:raw` modifier.
-pub fn parse_line_ranges(raw_sel: &str, total_lines: usize) -> Result<(Vec<(usize, usize)>, bool)> {
+fn collect_selector_parts(raw_sel: &str) -> (Vec<&str>, bool) {
     let mut is_raw = false;
-    let mut range_parts: Vec<&str> = Vec::new();
+    let mut range_parts = Vec::new();
     for segment in raw_sel.trim().trim_start_matches(':').split(':') {
         let seg = segment.trim();
         if seg.is_empty() {
@@ -978,6 +974,73 @@ pub fn parse_line_ranges(raw_sel: &str, total_lines: usize) -> Result<(Vec<(usiz
             range_parts.push(seg);
         }
     }
+    (range_parts, is_raw)
+}
+
+fn selector_is_raw(selector: Option<&str>) -> bool {
+    selector.is_some_and(|sel| collect_selector_parts(sel).1)
+}
+
+/// Split raw text into logical lines without a phantom trailing empty line caused by a final `\n`.
+fn split_raw_lines(text: &str) -> (Vec<&str>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), false);
+    }
+    let has_trailing_nl = text.ends_with('\n');
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    (trimmed.split('\n').collect(), has_trailing_nl)
+}
+
+fn default_cap_notice(total_lines: usize) -> String {
+    format!(
+        "... [showing lines 1-{DEFAULT_TEXT_LINE_LIMIT} of {total_lines}; pass selector (e.g. \"{}-{total_lines}\" or \"-50\") or use code_summary/code_outline]\n",
+        DEFAULT_TEXT_LINE_LIMIT + 1
+    )
+}
+
+/// Parse OMP-style multi-range / tail line selectors (e.g. `"1-40,120-160,-20"`, `"-50"`, `"10-25:raw"`).
+pub fn resolve_requested_ranges(
+    selector: Option<&str>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    total_lines: usize,
+) -> Result<ResolvedRanges> {
+    if total_lines == 0 {
+        if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            let (range_parts, is_raw) = collect_selector_parts(sel);
+            ensure!(
+                range_parts.is_empty(),
+                "selector '{sel}' did not match any lines in file (total_lines=0)"
+            );
+            return Ok((Vec::new(), is_raw, None));
+        }
+        return Ok((Vec::new(), false, None));
+    }
+    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        let (range_parts, _) = collect_selector_parts(sel);
+        let (ranges, is_raw) = parse_line_ranges(sel, total_lines)?;
+        let capped_notice = (range_parts.is_empty() && total_lines > DEFAULT_TEXT_LINE_LIMIT)
+            .then(|| default_cap_notice(total_lines));
+        return Ok((ranges, is_raw, capped_notice));
+    }
+    if start_line.is_some() || end_line.is_some() {
+        let s = start_line.unwrap_or(1).max(1).min(total_lines);
+        let e = end_line.unwrap_or(total_lines).max(s).min(total_lines);
+        return Ok((vec![(s, e)], false, None));
+    }
+    if total_lines > DEFAULT_TEXT_LINE_LIMIT {
+        return Ok((
+            vec![(1, DEFAULT_TEXT_LINE_LIMIT)],
+            false,
+            Some(default_cap_notice(total_lines)),
+        ));
+    }
+    Ok((vec![(1, total_lines)], false, None))
+}
+
+/// Parse comma-separated ranges & tail specs (`N`, `N-M`, `-N`) plus optional `:raw` modifier.
+pub fn parse_line_ranges(raw_sel: &str, total_lines: usize) -> Result<(Vec<(usize, usize)>, bool)> {
+    let (range_parts, is_raw) = collect_selector_parts(raw_sel);
     if range_parts.is_empty() {
         return Ok((vec![(1, total_lines.min(DEFAULT_TEXT_LINE_LIMIT))], is_raw));
     }
@@ -1275,6 +1338,76 @@ mod tests {
         let nb_out = execute(base_input(root.clone(), "demo.ipynb"), None, None)?;
         assert!(nb_out.contains("# %% [code] cell:0"), "{nb_out}");
         assert!(nb_out.contains("print(x)"), "{nb_out}");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_read_trailing_newline_and_eof_bounds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+
+        // 1. Trailing newline in `:raw` returns exact content with no phantom extra newline,
+        //    and line index 3 fails with explicit `total_lines=2`.
+        fs::write(root.join("nl.txt"), "alpha\nbeta\n")?;
+        let mut raw_full = base_input(root.clone(), "nl.txt");
+        raw_full.selector = Some(":raw".into());
+        assert_eq!(execute(raw_full, None, None)?, "alpha\nbeta\n");
+
+        let mut line3 = base_input(root.clone(), "nl.txt");
+        line3.selector = Some("3:raw".into());
+        let err3 = execute(line3, None, None).expect_err("line 3 must fail when total_lines=2");
+        assert!(err3.to_string().contains("total_lines=2"), "{err3:#}");
+
+        let mut past_eof = base_input(root.clone(), "nl.txt");
+        past_eof.selector = Some("10-20:raw".into());
+        let err_eof = execute(past_eof, None, None).expect_err("range past EOF must fail");
+        assert!(err_eof.to_string().contains("total_lines=2"), "{err_eof:#}");
+
+        // Default hashline mode still keeps `split('\n')` numbering for `omp-edit` compatibility.
+        let hl_out = execute(base_input(root.clone(), "nl.txt"), None, None)?;
+        assert!(hl_out.contains("(3 lines)"), "{hl_out}");
+        assert!(hl_out.contains("2:beta"), "{hl_out}");
+
+        // 2. File without trailing newline preserves absence of trailing newline.
+        fs::write(root.join("no_nl.txt"), "alpha\nbeta")?;
+        let mut raw_no_nl = base_input(root.clone(), "no_nl.txt");
+        raw_no_nl.selector = Some(":raw".into());
+        assert_eq!(execute(raw_no_nl, None, None)?, "alpha\nbeta");
+
+        // 3. Empty file rejects explicit range selectors but allows bare `:raw`.
+        fs::write(root.join("empty.txt"), "")?;
+        let mut empty_raw = base_input(root.clone(), "empty.txt");
+        empty_raw.selector = Some(":raw".into());
+        assert_eq!(execute(empty_raw, None, None)?, "");
+
+        let mut empty_range = base_input(root.clone(), "empty.txt");
+        empty_range.selector = Some("1-5:raw".into());
+        let err_empty = execute(empty_range, None, None).expect_err("range on empty file must fail");
+        assert!(err_empty.to_string().contains("total_lines=0"), "{err_empty:#}");
+
+        // 4. Disjoint `:raw` ranges emit no `...` elision separator.
+        fs::write(root.join("three.txt"), "a\nb\nc\n")?;
+        let mut disjoint = base_input(root.clone(), "three.txt");
+        disjoint.selector = Some("1-1,3-3:raw".into());
+        assert_eq!(execute(disjoint, None, None)?, "a\nc\n");
+
+        // 5. Notebook ReadLedger view_key distinguishes `hashline=false` vs `:raw`.
+        fs::write(
+            root.join("nb.ipynb"),
+            r#"{"cells":[{"cell_type":"code","source":["x = 1"],"metadata":{},"outputs":[]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+        )?;
+        let ledger = ReadLedger::new();
+        let mut nb_num = base_input(root.clone(), "nb.ipynb");
+        nb_num.hashline = Some(false);
+        let nb_num_out = execute(nb_num, Some(&ledger), None)?;
+        assert!(nb_num_out.contains("1:# %% [code] cell:0"), "{nb_num_out}");
+
+        let mut nb_raw = base_input(root.clone(), "nb.ipynb");
+        nb_raw.selector = Some(":raw".into());
+        let nb_raw_out = execute(nb_raw, Some(&ledger), None)?;
+        assert!(!nb_raw_out.contains("[UNCHANGED]"), "{nb_raw_out}");
+        assert!(!nb_raw_out.starts_with("1:"), "{nb_raw_out}");
+        assert!(nb_raw_out.contains("# %% [code] cell:0"), "{nb_raw_out}");
         Ok(())
     }
 }

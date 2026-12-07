@@ -2,7 +2,7 @@
 
 ## Why `omp-toolkit` v2.1 exists
 
-[Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.3`) is a batteries-included coding agent with high-performance Rust crates (`omp-ast`, `omp-xfs`, `omp-diff`, `omp-edit`, `omp-web`, `omp-shell`, `omp-builtins`, `omp-vcs`, `omp-iso`, `omp-vfs`) paired with a tightly coupled TypeScript agent loop. Some OMP features intrinsically require owning the model loop (e.g., `Magic` edit's auxiliary model, `jfind`'s judge model, `TTSR` mid-stream token interception, `Advisor` sidecar turns, and `snapcompact` visual frame compaction).
+[Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.8`) is a batteries-included coding agent with high-performance Rust crates (`omp-ast`, `omp-xfs`, `omp-diff`, `omp-edit`, `omp-web`, `omp-shell`, `omp-builtins`, `omp-vcs`, `omp-iso`, `omp-vfs`) paired with a tightly coupled TypeScript agent loop. Some OMP features intrinsically require owning the model loop (e.g., `Magic` edit's auxiliary model, `jfind`'s judge model, `TTSR` mid-stream token interception, `Advisor` sidecar turns, and `snapcompact` visual frame compaction).
 
 `omp-toolkit` v2.1 extracts **all high-leverage deterministic engines** (15 MCP tools) that operate at 100% fidelity inside any external coding agent (Antigravity, Claude Code, Codex, Cursor, VS Code, etc.) — without dragging in OMP's TypeScript runtime or polluting workspaces:
 - Zero-embedding incremental Tree-sitter repository index (`repo_index`: Repo Map, symbol search, OMP `jfind`-style lexical IDF ranking, static cross-file references) cached outside the repo in SQLite+FTS5
@@ -40,7 +40,7 @@
          ▼                     ▼                      ▼                      ▼
 ┌───────────────────┐ ┌─────────────────┐ ┌───────────────────────┐ ┌────────────────────┐
 │ crates/ast + xfs  │ │   crates/diff   │ │ crates/shell + iso +  │ │ src/output_budget  │
-│ + vfs (OMP 19.4.3)│ │ In-memory diff  │ │ builtins + vcs (19.4) │ │ <=8.5KB JSON/Text  │
+│ + vfs (OMP 19.4.8)│ │ In-memory diff  │ │ builtins + vcs (19.4) │ │ <=8.5KB JSON/Text  │
 │ 17 native grammars│ │ (zero /tmp)     │ │ Bash 5.3 + minimizer  │ │ spill-to-disk FIFO │
 └───────────────────┘ └─────────────────┘ └───────────────────────┘ └────────────────────┘
 ```
@@ -54,7 +54,7 @@
 2. **True Full-Repo AST Engine (`omp-ast` + `omp-xfs`)**:
    Uses `omp_ast::search::{discover, find_page, rewrite}` backed by `omp-xfs` parallel gitignore/worktree-aware directory walking with literal-brace glob normalization and cooperative yielding. `omp-ast` builds with `default-features = false` so 17 compiled native tree-sitter grammars work immediately without dragging in `wasmtime` / `cranelift`.
 3. **Full Embedded Shell + Unified `omp-shell::minimizer`**:
-   Integrates Oh My Pi `v19.4.3`'s `crates/shell`, `crates/builtins`, `crates/vcs`, and `crates/iso` directly so both persistent/batch `shell` runs and standalone `minimize_output` share the exact same Bash-syntax-aware minimizer (20+ Rust filters + 67 TOML pipelines), cross-platform in-process coreutils (`rg`, `fd`, `jq`, `sed`, `grep`, `awk`, `find`, `diff`, `perl`), and AST-based `analyze_approval` destructive-command guard.
+   Integrates Oh My Pi `v19.4.8`'s `crates/shell`, `crates/builtins`, `crates/vcs`, and `crates/iso` directly so both persistent/batch `shell` runs and standalone `minimize_output` share the exact same Bash-syntax-aware minimizer (20+ Rust filters + 67 TOML pipelines), cross-platform in-process coreutils (`rg`, `fd`, `jq`, `sed`, `grep`, `awk`, `find`, `diff`, `perl`), and AST-based `analyze_approval` destructive-command guard.
 4. **Loopback `omp.*` Code-Mode Bridge (`src/eval/`)**:
    Rust hosts persistent Python 3 and Bun/Node worker processes per `(root, lang, session_id)` with 20-minute idle reaping, RSS >2 GB warnings, timeout kill-and-reset recovery, and an authenticated `127.0.0.1` loopback bridge exposing `outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, and `git_conflicts`.
 5. **Universal MCP Response Budgeting (`src/output_budget.rs`)**:

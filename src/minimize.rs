@@ -1,5 +1,5 @@
 //! Command-aware CLI output minimizer backed directly by `omp-shell::minimizer`
-//! (Oh My Pi v19.4.3's full Bash-syntax-aware output minimizer with 20+ Rust filters
+//! (Oh My Pi v19.4.8's full Bash-syntax-aware output minimizer with 20+ Rust filters
 //! and 67 TOML pipelines).
 
 use std::path::PathBuf;

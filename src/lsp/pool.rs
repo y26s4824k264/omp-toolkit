@@ -4,7 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -247,6 +247,21 @@ impl LspPool {
                 pool.reap_idle().await;
             }
         })
+    }
+
+    /// Close any open document matching `abs_path` across all live pooled servers.
+    pub async fn close_path_for_all(&self, abs_path: &Path) {
+        let clients: Vec<Arc<LspClient>> = {
+            let guard = self.clients.lock().await;
+            guard
+                .values()
+                .filter(|entry| !entry.client.is_dead())
+                .map(|entry| Arc::clone(&entry.client))
+                .collect()
+        };
+        for client in clients {
+            client.close_path(abs_path).await;
+        }
     }
 
     /// Gracefully shut down all persistent language servers.

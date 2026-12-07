@@ -87,6 +87,18 @@ impl LspClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if !crate::lsp::config::local_binaries_disabled()
+            && crate::lsp::config::is_python_server(&server.def)
+            && let Some((venv_dir, bin_dir)) =
+                crate::lsp::config::detect_python_venv(&server.workspace_root)
+        {
+            cmd.env("VIRTUAL_ENV", &venv_dir);
+            if let Some(new_path) =
+                crate::lsp::config::build_venv_path(&bin_dir, std::env::var_os("PATH").as_deref())
+            {
+                cmd.env("PATH", new_path);
+            }
+        }
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -366,6 +378,41 @@ impl LspClient {
     pub async fn close_uri(&self, uri: &str) {
         let removed = self.open_docs.lock().await.remove(uri).is_some();
         if removed {
+            let _ = self
+                .notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }))
+                .await;
+        }
+    }
+
+    /// Close every tracked open document URI matching `abs_path` directly or via canonicalized symlinks.
+    pub async fn close_path(&self, abs_path: &Path) {
+        let target_uri = path_to_file_uri(abs_path).ok();
+        let target_canon = abs_path
+            .canonicalize()
+            .unwrap_or_else(|_| abs_path.to_path_buf());
+        let uris_to_close: Vec<String> = {
+            let mut docs = self.open_docs.lock().await;
+            let matching: Vec<String> = docs
+                .keys()
+                .filter(|uri| {
+                    if target_uri.as_deref() == Some(uri.as_str()) {
+                        return true;
+                    }
+                    let Ok(p) = crate::path_guard::file_uri_to_path(uri) else {
+                        return false;
+                    };
+                    p == abs_path
+                        || p == target_canon
+                        || p.canonicalize().ok().as_deref() == Some(target_canon.as_path())
+                })
+                .cloned()
+                .collect();
+            for uri in &matching {
+                docs.remove(uri);
+            }
+            matching
+        };
+        for uri in uris_to_close {
             let _ = self
                 .notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }))
                 .await;
