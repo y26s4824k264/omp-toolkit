@@ -1424,7 +1424,15 @@ Default to `omp` MCP tools for all in-repo code reading, search, editing, and sh
 ## Context, Cache & SSE Hygiene
 - Read the `SessionStart` snapshot (`[omp-toolkit startup snapshot]`, including nested `AGENTS.md`, cached index stats, and top project memories) before running `ls` or `git status`.
 - When any tool response includes a `spill_path`, inspect it selectively with ranged `read_file(StartLine, EndLine)` or `eval` rather than dumping the entire file.
-- Keep `batch_edit(verify)` and `shell` checks fast and targeted (`<=45s`; no long-running servers/watchers); avoid mid-session model/effort/Plan-Mode toggling; split very large writes across turns; suggest `/compact` or a fresh session past ~150k–250k tokens.
+- Keep `batch_edit(verify)` and `shell` checks fast and targeted (`<=45s`; no long-running servers/watchers); avoid mid-session model/effort/Plan-Mode toggling; split very large writes across turns.
+- **~150k context budget & noisy-work isolation**: Write a brief handoff/plan note and suggest a fresh session or `/compact` past ~150k tokens or after completing a sub-task. Offload broad codebase exploration and log diving to short-lived subagents (`flash`/light model when possible) returning concise text summaries only.
+- **No blind paths or schema re-reads**: Never guess file paths—locate via index/search before reading or editing. Do not re-read lazy-MCP schema files already loaded in-session.
+
+## Engineering Discipline
+- **Narrow scope**: One cohesive task per session. Change only what is required; never drive-by refactor or leave dead compatibility shims unless explicitly requested.
+- **Vertical-slice TDD**: When writing tests, add one failing test at a public seam → minimal passing implementation → repeat. Never mock internal collaborators or write tautological assertions reusing implementation logic.
+- **Evidence before done**: Never claim a fix works without running a targeted build/test/runtime check and reporting the real outcome.
+- **Rule of two**: Push mechanical mistakes into linters, types, or verification scripts first; only promote a lesson into rules/skills after it fails twice.
 "#
 }
 
