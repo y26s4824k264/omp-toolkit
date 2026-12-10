@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-从 [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.8`) 完整抽取的**纯 Rust 单二进制**全功能代码智能与执行引擎，原生支持 **Windows / macOS / Linux**（`x64` & `arm64`），一键适配 **Antigravity（反重力）**、**ChatGPT 桌面端 / Codex**、**WorkBuddy**、**CodeBuddy**、**Trae / Trae CN**、**Qoder**、**通义灵码**、**Claude Code**、**Cursor**、**VS Code / GitHub Copilot**、**Claude Desktop**、**Windsurf**、**Kiro**、**Cline**、**Roo Code**、**Zed** 及任意 stdio MCP 客户端。
+从 [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`v19.4.11`) 完整抽取的**纯 Rust 单二进制**全功能代码智能与执行引擎，原生支持 **Windows / macOS / Linux**（`x64` & `arm64`），一键适配 **Antigravity（反重力）**、**ChatGPT 桌面端 / Codex**、**WorkBuddy**、**CodeBuddy**、**Trae / Trae CN**、**Qoder**、**通义灵码**、**Claude Code**、**Cursor**、**VS Code / GitHub Copilot**、**Claude Desktop**、**Windsurf**、**Kiro**、**Cline**、**Roo Code**、**Zed** 及任意 stdio MCP 客户端。
 
 - **跨平台纯 Rust 单二进制全栈内核**：完整支持 macOS（`arm64`/`x64`）、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`）——内置 Oh My Pi 嵌入式 Bash 5.3 / Zsh 5.9 引擎（`omp-shell`）、67+ 进程内 coreutils（`omp-builtins`）、AST/LSP/DAP/`omp-edit`/`omp-web` 引擎、零 Embedding 增量索引（`repo_index`）、会话级防重读账本（`ReadLedger`）、多源智能读取（`smart_read`）、跨会话项目记忆（`memory`）、原生 `SessionStart` 启动快照 Hook，以及持久 Python/JS Code-Mode `eval` 回环桥。
 - **默认自动补齐最全语言服务器**：`install.sh` / `install.ps1` 与 `omp-toolkit lsp-install` 会自动把 18 套主流语言服务器（TypeScript/JS、Vue 3、HTML/CSS/JSON/ESLint、Python Pyright + Ruff、YAML、Bash、Dockerfile、Tailwind CSS、Svelte、Astro、GraphQL、Prisma、Emmet、Vim、PHP、Go `gopls`、Rust `rust-analyzer`）安装到独立托管目录并自动发现，不污染全局环境（传 `--without-lsp` 可跳过）。
@@ -14,7 +14,7 @@
 
 ## 核心能力（15 个高杠杆 MCP 工具）
 
-| MCP 工具 | 读写模式 | 抽取自 OMP (`v19.4.8`) 及 v2.1 扩展核心能力 |
+| MCP 工具 | 读写模式 | 抽取自 OMP (`v19.4.11`) 及 v2.1 扩展核心能力 |
 | --- | --- | --- |
 | `repo_index` | 只读（外部缓存） | **零 Embedding 增量 Tree-sitter 仓库索引**（SQLite+FTS5 缓存于仓库外，`mtime`+`blake3` 毫秒级跳过）：全局架构 **Repo Map**（`map`）、跨仓符号秒查（`symbols`）、继承自 OMP `jfind` 的**词法 IDF 文件与片段排序**（`rank`）与免 LSP 静态跨文件引用（`references`）。 |
 | `smart_read` | 只读 | **多源智能读取 + 会话 ReadLedger 防重读/增量 Diff** + `[path#TAG]` 哈希锚点：支持多段/尾部行选择器（`1-40,120-160,-20`）、进程内 `jaq` JSON/JSONL 切片、只读 SQLite 表结构/`SELECT`、`.zip`/`.tar`/`.tar.gz` 成员缓存读取、原生 `pdf-inspector` PDF 转 Markdown 与 `.ipynb` 单元格投影。 |
@@ -164,7 +164,7 @@ printf '{"workspacePaths":["%s"]}' "$PWD" | omp-toolkit session-start
 - [docs/clients.md](docs/clients.md) — 17 种国内外 AI 软件支持矩阵、一键适配/卸载与 GUI `PATH` 避坑指南
 - [docs/tools.md](docs/tools.md) — 15 个 MCP 工具参数手册与完整 CLI 参考
 - [docs/architecture.md](docs/architecture.md) — 抽取架构、全栈引擎布局与核心工程设计
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — 上游 Oh My Pi (`v19.4.8`) 与 RTK 开源归属声明
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — 上游 Oh My Pi (`v19.4.11`) 与 RTK 开源归属声明
 
 ## 许可证
 

@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A full-power, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/oh-my-pi) (`v19.4.8`)'s core engines — natively supporting **Windows**, **macOS**, and **Linux** (`x64` & `arm64`), and plugging cleanly into **Antigravity (AGY)**, **ChatGPT Desktop / Codex**, **WorkBuddy**, **CodeBuddy**, **Trae**, **Qoder**, **Tongyi Lingma**, **Claude Code**, **Cursor**, **VS Code / GitHub Copilot**, **Claude Desktop**, **Windsurf**, **Kiro**, **Cline**, **Roo Code**, **Zed**, and any stdio MCP client.
+A full-power, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/oh-my-pi) (`v19.4.11`)'s core engines — natively supporting **Windows**, **macOS**, and **Linux** (`x64` & `arm64`), and plugging cleanly into **Antigravity (AGY)**, **ChatGPT Desktop / Codex**, **WorkBuddy**, **CodeBuddy**, **Trae**, **Qoder**, **Tongyi Lingma**, **Claude Code**, **Cursor**, **VS Code / GitHub Copilot**, **Claude Desktop**, **Windsurf**, **Kiro**, **Cline**, **Roo Code**, **Zed**, and any stdio MCP client.
 
 - **Cross-platform single native binary**: macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) — embeds Oh My Pi's Bash 5.3 / Zsh 5.9 engine (`omp-shell`), 67+ cross-platform in-process coreutils (`omp-builtins`), AST/LSP/DAP/`omp-edit`/`omp-web` engines, zero-embedding incremental SQLite+FTS5 `repo_index`, anti-repeat-read `ReadLedger`, multi-source `smart_read`, cross-session SQLite FTS5 `memory`, native `SessionStart` workspace snapshot hook, and persistent Code-Mode `eval` bridge.
 - **Automatic full language-server provisioning**: `install.sh` / `install.ps1` and `omp-toolkit lsp-install` automatically provision 18 mainstream language servers (TypeScript/JS, Vue 3, HTML/CSS/JSON/ESLint, Python Pyright + Ruff, YAML, Bash, Dockerfile, Tailwind CSS, Svelte, Astro, GraphQL, Prisma, Emmet, Vim, PHP, Go `gopls`, Rust `rust-analyzer`) into an isolated managed directory (pass `--without-lsp` to skip).
@@ -14,7 +14,7 @@ A full-power, single-binary Rust extraction of [Oh My Pi](https://github.com/can
 
 ## Core Capabilities (15 MCP Tools)
 
-| Tool | Read / Write | What it extracts from Oh My Pi (`v19.4.8`) & v2.1 extensions |
+| Tool | Read / Write | What it extracts from Oh My Pi (`v19.4.11`) & v2.1 extensions |
 | --- | --- | --- |
 | `repo_index` | Read-only (cached) | Zero-embedding incremental Tree-sitter index stored outside the repo in SQLite+FTS5 (`mtime`+`blake3` fast-skip): centrality-ranked **Repo Map** (`map`), sub-ms cross-repo **Symbol Search** (`symbols`), OMP `jfind`-style **Lexical IDF File & Passage Ranking** (`rank`), and static **References** (`references`). |
 | `smart_read` | Read-only | Multi-source reader with session **ReadLedger** dedup (`UNCHANGED` capsules & `UPDATED DIFF` deltas) and `[path#TAG]` hashline snapshots: multi-range & tail selectors (`1-40,120-160,-20`), in-process `jaq` JSON/JSONL slicing, read-only SQLite schemas/`SELECT`, cached `.zip`/`.tar`/`.tar.gz` inspection, native `pdf-inspector` PDF→Markdown, and `.ipynb` cell projection. |
@@ -164,7 +164,7 @@ printf '{"workspacePaths":["%s"]}' "$PWD" | omp-toolkit session-start
 - [docs/clients.md](docs/clients.md) — Supported AI software, one-click setup, GUI `PATH` tips, and clean uninstall
 - [docs/tools.md](docs/tools.md) — Complete MCP tool schemas and CLI reference
 - [docs/architecture.md](docs/architecture.md) — Extraction philosophy, crate layout, and engineering decisions
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Upstream Oh My Pi (`v19.4.8`) and RTK MIT license attributions
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Upstream Oh My Pi (`v19.4.11`) and RTK MIT license attributions
 
 ## License
 
