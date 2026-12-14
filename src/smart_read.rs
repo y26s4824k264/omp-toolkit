@@ -531,12 +531,50 @@ fn parse_page_marker(line: &str) -> Option<usize> {
     rest.trim().parse::<usize>().ok()
 }
 
-fn read_sqlite_file(abs: &Path, display: &str, input: &SmartReadInput) -> Result<String> {
-    let conn = Connection::open_with_flags(
+fn probe_sqlite_readable(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT 1 FROM sqlite_master LIMIT 1")?;
+    let mut rows = stmt.query([])?;
+    let _ = rows.next()?;
+    Ok(())
+}
+
+/// Open a SQLite database strictly read-only, falling back to `?mode=ro&immutable=1`
+/// when standard read-only open/probe fails (e.g. WAL-mode DBs in read-only directories
+/// or without `-wal`/`-shm` sidecars on macOS).
+fn open_sqlite_readonly(abs: &Path, display: &str) -> Result<Connection> {
+    let primary_err = match Connection::open_with_flags(
         abs,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("open SQLite database read-only: {display}"))?;
+    ) {
+        Ok(conn) => match probe_sqlite_readable(&conn) {
+            Ok(()) => {
+                let _ = conn.execute_batch("PRAGMA query_only = ON;");
+                return Ok(conn);
+            }
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+
+    if let Ok(mut uri) = url::Url::from_file_path(abs) {
+        uri.set_query(Some("mode=ro&immutable=1"));
+        if let Ok(conn) = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        ) && probe_sqlite_readable(&conn).is_ok()
+        {
+            let _ = conn.execute_batch("PRAGMA query_only = ON;");
+            return Ok(conn);
+        }
+    }
+
+    Err(primary_err).with_context(|| format!("open SQLite database read-only: {display}"))
+}
+
+fn read_sqlite_file(abs: &Path, display: &str, input: &SmartReadInput) -> Result<String> {
+    let conn = open_sqlite_readonly(abs, display)?;
     let limit = input
         .limit
         .unwrap_or(DEFAULT_SQLITE_ROW_LIMIT)
@@ -1408,6 +1446,61 @@ mod tests {
         assert!(!nb_raw_out.contains("[UNCHANGED]"), "{nb_raw_out}");
         assert!(!nb_raw_out.starts_with("1:"), "{nb_raw_out}");
         assert!(nb_raw_out.contains("# %% [code] cell:0"), "{nb_raw_out}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_readonly_wal_in_readonly_dir_falls_back_to_immutable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermsGuard {
+            dir: PathBuf,
+            file: PathBuf,
+        }
+        impl Drop for RestorePermsGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o755));
+                let _ = fs::set_permissions(&self.file, fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let ro_dir = root.join("ro_dir");
+        fs::create_dir_all(&ro_dir)?;
+        let db_path = ro_dir.join("wal.sqlite");
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
+                 INSERT INTO items (label) VALUES ('wal_ok');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+        }
+        let _ = fs::remove_file(ro_dir.join("wal.sqlite-wal"));
+        let _ = fs::remove_file(ro_dir.join("wal.sqlite-shm"));
+
+        let _guard = RestorePermsGuard {
+            dir: ro_dir.clone(),
+            file: db_path.clone(),
+        };
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555))?;
+
+        let schema_out = execute(base_input(root.clone(), "ro_dir/wal.sqlite"), None, None)?;
+        let schema_val: Value = serde_json::from_str(&schema_out)?;
+        assert_eq!(schema_val["table_count"], 1);
+        assert_eq!(schema_val["tables"][0]["name"], "items");
+        assert_eq!(schema_val["tables"][0]["rows"], 1);
+
+        let mut q = base_input(root, "ro_dir/wal.sqlite");
+        q.sqlite_query = Some("SELECT label FROM items".into());
+        let q_out = execute(q, None, None)?;
+        let q_val: Value = serde_json::from_str(&q_out)?;
+        assert_eq!(q_val["row_count"], 1);
+        assert_eq!(q_val["rows"][0]["label"], "wal_ok");
         Ok(())
     }
 }
