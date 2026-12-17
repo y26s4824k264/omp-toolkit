@@ -4,15 +4,15 @@ English · [简体中文](README.zh-CN.md)
 
 A full-power, single-binary Rust extraction of [Oh My Pi](https://github.com/can1357/oh-my-pi) (`v19.7.1`)'s core engines — natively supporting **Windows**, **macOS**, and **Linux** (`x64` & `arm64`), and plugging cleanly into **Antigravity (AGY)**, **ChatGPT Desktop / Codex**, **WorkBuddy**, **CodeBuddy**, **Trae**, **Qoder**, **Tongyi Lingma**, **Claude Code**, **Cursor**, **VS Code / GitHub Copilot**, **Claude Desktop**, **Windsurf**, **Kiro**, **Cline**, **Roo Code**, **Zed**, and any stdio MCP client.
 
-- **Cross-platform single native binary**: macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) — embeds Oh My Pi's Bash 5.3 / Zsh 5.9 engine (`omp-shell`), 67+ cross-platform in-process coreutils (`omp-builtins`), AST/LSP/DAP/`omp-edit`/`omp-web` engines, zero-embedding incremental SQLite+FTS5 `repo_index`, anti-repeat-read `ReadLedger`, multi-source `smart_read`, cross-session SQLite FTS5 `memory`, native `SessionStart` workspace snapshot hook, and persistent Code-Mode `eval` bridge.
+- **Cross-platform single native binary**: macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) — embeds Oh My Pi's Bash 5.3 / Zsh 5.9 engine (`omp-shell`), 67+ cross-platform in-process coreutils (`omp-builtins`), AST/LSP/DAP/`omp-edit` engines, zero-embedding incremental SQLite+FTS5 `repo_index`, anti-repeat-read `ReadLedger`, multi-source `smart_read`, cross-session SQLite FTS5 `memory`, native `SessionStart` workspace snapshot hook, and persistent Code-Mode `eval` bridge.
 - **Automatic full language-server provisioning**: `install.sh` / `install.ps1` and `omp-toolkit lsp-install` automatically provision 18 mainstream language servers (TypeScript/JS, Vue 3, HTML/CSS/JSON/ESLint, Python Pyright + Ruff, YAML, Bash, Dockerfile, Tailwind CSS, Svelte, Astro, GraphQL, Prisma, Emmet, Vim, PHP, Go `gopls`, Rust `rust-analyzer`) into an isolated managed directory (pass `--without-lsp` to skip).
-- **In-process MCP & CLI with universal spill protection**: zero `/tmp` patch leaks, universal `<=8.5 KB` serialized MCP response budgeting with disk spill across all 15 tools, and AST destructive-command safety guards.
+- **In-process MCP & CLI with universal spill protection**: zero `/tmp` patch leaks, universal `<=8.5 KB` serialized MCP response budgeting with disk spill across all 14 tools, and AST destructive-command safety guards.
 - **Non-intrusive setup**: never edits your global `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`; structural rewrites and conflict resolutions default to dry-run unified diff preview (`apply: false`).
 - **Built-in one-click setup & rollback**: `omp-toolkit setup` configures or cleanly removes integrations across 17 supported international & Chinese AI clients.
 
 ---
 
-## Core Capabilities (15 MCP Tools)
+## Core Capabilities (14 MCP Tools)
 
 | Tool | Read / Write | What it extracts from Oh My Pi (`v19.7.1`) & v2.1 extensions |
 | --- | --- | --- |
@@ -25,9 +25,8 @@ A full-power, single-binary Rust extraction of [Oh My Pi](https://github.com/can
 | `batch_edit` | Atomic multi-file | Atomic multi-file / multi-hunk text editing (`mode`: `hunks` default, or upstream `omp-edit` `hashline`/`apply_patch`/`patch`/`replace`/`sloppy` via `payload`), `auto-generated-guard` (`allow_generated`), `.ipynb` editing, persistent hashline tags & `@register` clipboard, CRLF preservation, `±50`-line drift auto-recovery, unified `diff`, and optional post-edit `verify` via embedded `omp-shell`. |
 | `lsp` | Persistent pool | Cross-platform warm LSP pool (auto-syncs external edits, `$/progress` awareness, security toggles, idle reaping) supporting 14 actions (`status` through `rename_file`, `reload`, `shutdown`). |
 | `shell` | Persistent + Batch | Full-power embedded Bash 5.3 / Zsh 5.9 engine (`omp-shell` + `omp-builtins`: in-process `rg`, `fd`, `jq`, `sed`, `grep`, `awk`, `find`, `diff`, `perl`) with persistent `cwd`/env sessions, concurrent batch `commands` (up to 12), auto-minimizer, `<=8.5 KB` inline cap, AST destructive-command guard, and optional Git change tracking. |
-| `eval` | Persistent Code Mode | Persistent cross-platform Python 3 and JavaScript (Bun/Node) REPL wired to an authenticated loopback `omp.*` bridge (`repo_index`, `smart_read`, `memory`, `web_read`, `outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, `git_conflicts`). |
+| `eval` | Persistent Code Mode | Persistent cross-platform Python 3 and JavaScript (Bun/Node) REPL wired to an authenticated loopback `omp.*` bridge (`repo_index`, `smart_read`, `memory`, `outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, `git_conflicts`). |
 | `memory` | SQLite FTS5 | Cross-session project & global knowledge bank (`mnemopi`-inspired) with `camelCase`/`snake_case`/stem/CJK recall, importance × recency × BM25 ranking, and automatic `blake3` **`stale_files`** verification (top project notes also surface in `SessionStart`). |
-| `web_read` | Read-only | Upstream `omp-web` sans-I/O reader driven by pure-Rust `reqwest` (`rustls`) + `pdf-inspector` fallback for PDF URLs (`arxiv.org/pdf/...`), offline `html` mode, and SSRF private-IP protection. |
 | `debug` | Persistent sessions | Cross-platform multi-session DAP debugger using OMP's 14-adapter `defaults.json` (stdio & TCP socket adapters). |
 | `minimize_output` | Read-only | Command-aware output minimizer powered by `omp-shell::minimizer` (20+ Rust filters + 67 TOML pipelines). |
 | `git_conflicts` | Dry-run default | Parallel full-repo scan for 2-way & diff3 3-way Git conflict markers, plus structured batch resolution, CRLF-safe, diff preview by default. |
@@ -116,9 +115,8 @@ omp-toolkit index rank --query "ReadLedger unchanged diff"
 omp-toolkit read Cargo.toml --selector "1-20,-10"
 omp-toolkit read package.json --json-query ".dependencies | keys"
 
-# Cross-session project memory & clean web/PDF reader
+# Cross-session project memory
 omp-toolkit memory retain --title "Auth Flow" --content "JWT verified in src/auth.rs" --file src/auth.rs
-omp-toolkit web --url "https://arxiv.org/pdf/1706.03762" --pages "1-2"
 
 # Fold a large source file to ~120 visible lines, or expand one full syntactic block
 omp-toolkit summary src/code_ast.rs --unfold-until 120

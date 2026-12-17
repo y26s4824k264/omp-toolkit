@@ -673,7 +673,7 @@ fn action_stats(conn: &Connection, db_path: &Path, root: Option<&Path>) -> Resul
 
 /// Fast read-only helper for `session-start` hook to surface top architectural/pitfall notes.
 pub fn top_project_memories(workspace_dir: &Path, limit: usize) -> Vec<MemoryBrief> {
-    let Ok(canonical) = workspace_dir.canonicalize() else {
+    let Ok(canonical) = crate::path_guard::canonicalize_clean(workspace_dir) else {
         return Vec::new();
     };
     let Some(conn) = open_ro_existing() else {
@@ -739,7 +739,7 @@ pub fn recall_for_prompt(workspace_dir: &Path, query: &str, limit: usize) -> Vec
     if trimmed.chars().count() < 2 || limit == 0 {
         return Vec::new();
     }
-    let Ok(canonical) = workspace_dir.canonicalize() else {
+    let Ok(canonical) = crate::path_guard::canonicalize_clean(workspace_dir) else {
         return Vec::new();
     };
     let Some(conn) = open_ro_existing() else {

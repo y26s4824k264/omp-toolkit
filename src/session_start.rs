@@ -362,12 +362,12 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn is_home_or_fs_root(path: &Path) -> bool {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canon = crate::path_guard::canonicalize_clean(path).unwrap_or_else(|_| path.to_path_buf());
     if canon.parent().is_none() {
         return true;
     }
     if let Some(home) = resolve_home_dir() {
-        let canon_home = home.canonicalize().unwrap_or(home);
+        let canon_home = crate::path_guard::canonicalize_clean(&home).unwrap_or(home);
         if canon == canon_home {
             return true;
         }
@@ -432,9 +432,11 @@ fn resolve_workspace(payload: &Value, cli_root: Option<&Path>) -> Option<PathBuf
             } else if primary_is_home {
                 Some(cwd)
             } else {
-                let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+                let canon_cwd =
+                    crate::path_guard::canonicalize_clean(&cwd).unwrap_or_else(|_| cwd.clone());
                 let inside_explicit = non_home_explicit.iter().any(|r| {
-                    let cr = r.canonicalize().unwrap_or_else(|_| r.clone());
+                    let cr =
+                        crate::path_guard::canonicalize_clean(r).unwrap_or_else(|_| r.clone());
                     canon_cwd.starts_with(&cr)
                 });
                 if inside_explicit { Some(cwd) } else { Some(p) }

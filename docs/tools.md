@@ -1,6 +1,6 @@
 # MCP Tools & CLI Reference
 
-All **15 MCP tools** execute **in-process** inside the single `omp-toolkit` binary (no `/tmp` patch file leaks) and are protected by **universal MCP-layer output budgeting (`<=8.5 KB` serialized UTF-8 bytes by default)**. When a response exceeds the inline cap, the full untruncated payload is written to `~/.cache/omp-toolkit/spills/` (or `%LOCALAPPDATA%\omp-toolkit\spills\` / `$OMP_TOOLKIT_CACHE_DIR/spills`) and a valid JSON/text summary with `spill_path` is returned.
+All **14 MCP tools** execute **in-process** inside the single `omp-toolkit` binary (no `/tmp` patch file leaks) and are protected by **universal MCP-layer output budgeting (`<=8.5 KB` serialized UTF-8 bytes by default)**. When a response exceeds the inline cap, the full untruncated payload is written to `~/.cache/omp-toolkit/spills/` (or `%LOCALAPPDATA%\omp-toolkit\spills\` / `$OMP_TOOLKIT_CACHE_DIR/spills`) and a valid JSON/text summary with `spill_path` is returned.
 
 The CLI exposes matching commands backed by the exact same Rust modules.
 
@@ -221,14 +221,6 @@ Inspired by upstream `mnemopi`: persists architecture, convention, pitfall, deci
 **Actions**: `retain`, `recall`, `list`, `edit`, `forget`, `stats`.
 
 **CLI**: `omp-toolkit memory retain --title "..." --content "..." --file src/lib.rs`, `omp-toolkit memory recall --query "..."`
-
----
-
-## 15. `web_read` — Clean Web, Feed & PDF URL Reader
-
-Powered by upstream `omp-web` + pure-Rust `reqwest` (`rustls`) + `pdf-inspector`: strips navigation/sidebars to clean Markdown or plain text, handles GitHub/arXiv/feeds and PDF URLs automatically, supports offline `html` rendering, and enforces an SSRF private-IP guard (`allow_private: false` by default).
-
-**CLI**: `omp-toolkit web --url "https://example.com/docs"` / `omp-toolkit web --html-file page.html`
 
 ---
 

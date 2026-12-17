@@ -184,15 +184,14 @@ impl LspPool {
     /// Shut down warm servers associated with `root` so the next request restarts them cleanly
     /// (useful after branch switches, dependency installs, or TypeScript/Volar drift).
     pub async fn reload_root(&self, root: &std::path::Path) -> usize {
-        let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let target =
+            crate::path_guard::canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
         let clients: Vec<Arc<LspClient>> = {
             let mut guard = self.clients.lock().await;
             let keys: Vec<PoolKey> = guard
                 .keys()
                 .filter(|k| {
-                    let ws = k
-                        .workspace_root
-                        .canonicalize()
+                    let ws = crate::path_guard::canonicalize_clean(&k.workspace_root)
                         .unwrap_or_else(|_| k.workspace_root.clone());
                     ws == target || ws.starts_with(&target) || target.starts_with(&ws)
                 })

@@ -1,6 +1,6 @@
-//! In-process stdio MCP server exposing 15 high-signal OMP tools:
+//! In-process stdio MCP server exposing 14 high-signal OMP tools:
 //! `repo_index`, `smart_read`, `code_summary`, `code_outline`, `ast_grep`, `ast_edit`,
-//! `batch_edit`, `lsp`, `shell`, `eval`, `memory`, `web_read`, `debug`,
+//! `batch_edit`, `lsp`, `shell`, `eval`, `memory`, `debug`,
 //! `minimize_output`, and `git_conflicts`.
 
 use std::{sync::Arc, time::Duration};
@@ -30,7 +30,6 @@ use crate::{
     repo_index::{self, RepoIndexInput},
     shell::{self, ShellInput, ShellPool},
     smart_read::{self, SmartReadInput},
-    web_read::{self, WebReadInput},
 };
 
 #[derive(Clone)]
@@ -215,7 +214,7 @@ impl OmpMcpServer {
     }
 
     #[tool(
-        description = "Persistent Code-Mode REPL (`lang`: `py` for Python 3 or `js` for Bun/Node) whose variables survive across turns. Exposes `ROOT` and `omp` (`repo_index`, `smart_read`, `memory`, `web_read`, `outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, `git_conflicts`) for single-turn multi-step code analysis, data processing, and verification with <=8.5 KB inline output budgeting."
+        description = "Persistent Code-Mode REPL (`lang`: `py` for Python 3 or `js` for Bun/Node) whose variables survive across turns. Exposes `ROOT` and `omp` (`repo_index`, `smart_read`, `memory`, `outline`, `summary`, `ast_grep`, `ast_edit`, `batch_edit`, `lsp`, `shell`, `read`, `minimize`, `git_conflicts`) for single-turn multi-step code analysis, data processing, and verification with <=8.5 KB inline output budgeting."
     )]
     async fn eval(&self, Parameters(input): Parameters<EvalInput>) -> CallToolResult {
         let budget = input
@@ -234,18 +233,6 @@ impl OmpMcpServer {
             .map_err(anyhow::Error::from)
             .and_then(|inner| inner);
         json_result_budgeted("memory", DEFAULT_INLINE_MAX_BYTES, res)
-    }
-
-    #[tool(
-        description = "Clean web page, documentation, RSS/Atom feed, GitHub/arXiv, and PDF URL reader powered by upstream `omp-web` + `pdf-inspector` (also supports offline `html` rendering). Strips nav/sidebars to clean Markdown/text with SSRF private-IP protection.",
-        annotations(read_only_hint = true)
-    )]
-    async fn web_read(&self, Parameters(input): Parameters<WebReadInput>) -> CallToolResult {
-        let budget = input
-            .max_bytes
-            .unwrap_or(DEFAULT_INLINE_MAX_BYTES)
-            .clamp(500, 32_000);
-        json_result_budgeted("web_read", budget, web_read::execute(input).await)
     }
 
     #[tool(
@@ -285,7 +272,7 @@ impl ServerHandler for OmpMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("omp-toolkit", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Full-power Oh My Pi MCP server (15 tools, universal <=8.5 KB inline spill budgeting): start large-repo exploration with `repo_index` (`map`, `symbols`, `rank`, `references`), use `smart_read` (selectors/JSON/SQLite/archives/PDF/notebooks + `[path#TAG]` hashline) and `code_summary`/`code_outline` (all wired to session ReadLedger to prevent repeat reads), `ast_grep`/`ast_edit` for structural search & refactors, `batch_edit` (`hunks` or `omp-edit` `hashline`/`apply_patch` + auto-generated guard + inline `verify`), `lsp` for IDE semantics, `shell` for persistent/batch Bash 5.3 with auto-minimizer, `eval` for persistent Python/JS Code Mode with `omp.*` helpers, `memory` for cross-session project notes with `blake3` staleness checks, `web_read` for clean Markdown web/PDF extraction, `debug` for live DAP debugging, `minimize_output`, and `git_conflicts`.",
+                "Full-power Oh My Pi MCP server (14 tools, universal <=8.5 KB inline spill budgeting): start large-repo exploration with `repo_index` (`map`, `symbols`, `rank`, `references`), use `smart_read` (selectors/JSON/SQLite/archives/PDF/notebooks + `[path#TAG]` hashline) and `code_summary`/`code_outline` (all wired to session ReadLedger to prevent repeat reads), `ast_grep`/`ast_edit` for structural search & refactors, `batch_edit` (`hunks` or `omp-edit` `hashline`/`apply_patch` + auto-generated guard + inline `verify`), `lsp` for IDE semantics, `shell` for persistent/batch Bash 5.3 with auto-minimizer, `eval` for persistent Python/JS Code Mode with `omp.*` helpers, `memory` for cross-session project notes with `blake3` staleness checks, `debug` for live DAP debugging, `minimize_output`, and `git_conflicts`.",
             )
     }
 }

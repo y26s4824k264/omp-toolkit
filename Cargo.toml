@@ -4,7 +4,7 @@ version = "2.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Full-power native MCP & CLI extraction of Oh My Pi's core engines (AST, Repo Index, Smart Read + ReadLedger, Multi-mode Edit, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, SQLite FTS5 Memory, Web Reader, output minimizer, Git conflicts)"
+description = "Full-power native MCP & CLI extraction of Oh My Pi's core engines (AST, Repo Index, Smart Read + ReadLedger, Multi-mode Edit, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, SQLite FTS5 Memory, output minimizer, Git conflicts)"
 repository = "https://github.com/y26s4824k264/omp-toolkit"
 
 [lib]
@@ -34,7 +34,6 @@ parking_lot.workspace = true
 pdf-inspector.workspace = true
 rayon.workspace = true
 regex.workspace = true
-reqwest.workspace = true
 rmcp = { version = "=3.11.0", default-features = false, features = ["macros", "server", "transport-io"] }
 rusqlite.workspace = true
 serde.workspace = true
@@ -54,7 +53,6 @@ omp-iso.workspace = true
 omp-shell.workspace = true
 omp-vcs.workspace = true
 omp-vfs.workspace = true
-omp-web.workspace = true
 omp-xfs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -73,7 +71,6 @@ members = [
     "crates/shell",
     "crates/vcs",
     "crates/vfs",
-    "crates/web",
     "crates/xfs",
     "crates/vendor/grep-searcher",
     "crates/vendor/jaq-core",
@@ -120,16 +117,13 @@ omp-iso = { path = "crates/iso" }
 omp-shell = { path = "crates/shell" }
 omp-vcs = { path = "crates/vcs" }
 omp-vfs = { path = "crates/vfs" }
-omp-web = { path = "crates/web" }
 omp-xfs = { path = "crates/xfs" }
 
-# Web, PDF, SQLite, Archive & Parallel Indexing
+# PDF, SQLite, Archive & Parallel Indexing
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-html5ever = "0.40.1"
 memchr = "2.8"
 pdf-inspector = "1"
 rayon = "1.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "cookies"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tar = "0.4"
 tree-sitter-lua = "0.5"

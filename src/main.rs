@@ -21,14 +21,13 @@ use omp_toolkit::{
     setup::{self, Client, SetupOptions},
     shell::{self, ShellInput, ShellPool},
     smart_read::{self, SmartReadInput},
-    web_read::{self, WebReadInput},
 };
 
 #[derive(Parser)]
 #[command(
     name = "omp-toolkit",
     version,
-    about = "Full-power native MCP server & CLI extracting Oh My Pi's core engines (AST, Repo Index, Smart Read + ReadLedger, Multi-mode Edit, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, Memory, Web Reader, conflicts, output minimizer)"
+    about = "Full-power native MCP server & CLI extracting Oh My Pi's core engines (AST, Repo Index, Smart Read + ReadLedger, Multi-mode Edit, LSP, DAP, embedded Bash 5.3 shell, persistent Code-Mode eval, Memory, conflicts, output minimizer)"
 )]
 struct Cli {
     /// Project root directory (defaults to current working directory).
@@ -228,31 +227,6 @@ enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Clean web page, feed, and PDF URL reader powered by `omp-web` + `pdf-inspector`.
-    Web {
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        html_file: Option<PathBuf>,
-        #[arg(long)]
-        base_url: Option<String>,
-        #[arg(long)]
-        format: Option<String>,
-        #[arg(long)]
-        mode: Option<String>,
-        #[arg(long)]
-        hidden: Option<String>,
-        #[arg(long)]
-        no_images: bool,
-        #[arg(long)]
-        selector: Option<String>,
-        #[arg(long)]
-        pages: Option<String>,
-        #[arg(long)]
-        timeout_sec: Option<u64>,
-        #[arg(long)]
-        allow_private: bool,
-    },
     /// Run a single LSP action (for warm reuse across turns, use `omp-toolkit mcp`).
     Lsp {
         action: String,
@@ -450,10 +424,9 @@ async fn main() -> Result<()> {
             home,
             json,
         } => {
-            let current_exe = std::env::current_exe()
-                .context("resolve current executable")?
-                .canonicalize()
-                .unwrap_or_else(|_| std::env::current_exe().unwrap());
+            let exe_path = std::env::current_exe().context("resolve current executable")?;
+            let current_exe = omp_toolkit::path_guard::canonicalize_clean(&exe_path)
+                .unwrap_or(exe_path);
             let binary = match install_bin {
                 Some(dir) => setup::install_binary(&current_exe, &dir, dry_run)?,
                 None => current_exe,
@@ -814,44 +787,6 @@ async fn main() -> Result<()> {
                 query,
                 limit,
             })?;
-            println!("{}", serde_json::to_string_pretty(&val)?);
-            Ok(())
-        }
-        Command::Web {
-            url,
-            html_file,
-            base_url,
-            format,
-            mode,
-            hidden,
-            no_images,
-            selector,
-            pages,
-            timeout_sec,
-            allow_private,
-        } => {
-            let html = match html_file {
-                Some(p) => Some(
-                    std::fs::read_to_string(&p)
-                        .with_context(|| format!("read HTML file {}", p.display()))?,
-                ),
-                None => None,
-            };
-            let val = web_read::execute(WebReadInput {
-                url,
-                html,
-                base_url,
-                format,
-                mode,
-                hidden,
-                images: Some(!no_images),
-                selector,
-                pages,
-                timeout_sec,
-                max_bytes: None,
-                allow_private: Some(allow_private),
-            })
-            .await?;
             println!("{}", serde_json::to_string_pretty(&val)?);
             Ok(())
         }

@@ -387,8 +387,7 @@ impl LspClient {
     /// Close every tracked open document URI matching `abs_path` directly or via canonicalized symlinks.
     pub async fn close_path(&self, abs_path: &Path) {
         let target_uri = path_to_file_uri(abs_path).ok();
-        let target_canon = abs_path
-            .canonicalize()
+        let target_canon = crate::path_guard::canonicalize_clean(abs_path)
             .unwrap_or_else(|_| abs_path.to_path_buf());
         let uris_to_close: Vec<String> = {
             let mut docs = self.open_docs.lock().await;
@@ -403,7 +402,8 @@ impl LspClient {
                     };
                     p == abs_path
                         || p == target_canon
-                        || p.canonicalize().ok().as_deref() == Some(target_canon.as_path())
+                        || crate::path_guard::canonicalize_clean(&p).ok().as_deref()
+                            == Some(target_canon.as_path())
                 })
                 .cloned()
                 .collect();

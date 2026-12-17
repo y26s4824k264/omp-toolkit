@@ -86,8 +86,7 @@ pub async fn execute(manager: &DapManager, input: DebugInput) -> Result<Value> {
             let root = resolve_root(input.root.as_ref().context("launch requires `root`")?)?;
             let prog_in = input.program.as_ref().context("launch requires `program`")?;
             let program = if prog_in.is_absolute() {
-                prog_in
-                    .canonicalize()
+                crate::path_guard::canonicalize_clean(prog_in)
                     .with_context(|| format!("resolve program {}", prog_in.display()))?
             } else {
                 resolve_in_root(&root, prog_in)?

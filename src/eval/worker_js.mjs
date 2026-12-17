@@ -100,12 +100,6 @@ const omp = {
   memory(action = "recall", opts = {}) {
     return bridgeCall("memory", { action, ...opts });
   },
-  web_read(urlOrOpts, opts = {}) {
-    if (typeof urlOrOpts === "string") {
-      return bridgeCall("web_read", { url: urlOrOpts, ...opts });
-    }
-    return bridgeCall("web_read", { ...(urlOrOpts || {}) });
-  },
 };
 
 let cellStdout = "";

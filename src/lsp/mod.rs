@@ -617,7 +617,7 @@ pub async fn collect_post_edit_diagnostics(
     let mut unique_files = Vec::new();
     let mut seen = HashSet::new();
     for path in changed_files {
-        let abs = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let abs = crate::path_guard::canonicalize_clean(path).unwrap_or_else(|_| path.clone());
         if abs.is_file() && seen.insert(abs.clone()) {
             unique_files.push(abs);
             if unique_files.len() >= 8 {
@@ -817,10 +817,11 @@ fn simplify_location_item(root: &Path, item: Value) -> Value {
         .or_else(|| item.pointer("/location/range"));
 
     if let (Some(uri), Some(range)) = (uri, range) {
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical_root =
+            crate::path_guard::canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
         let path = file_uri_to_path(uri)
             .map(|p| {
-                let normalized = p.canonicalize().unwrap_or(p);
+                let normalized = crate::path_guard::canonicalize_clean(&p).unwrap_or(p);
                 display_relative(&canonical_root, &normalized)
             })
             .unwrap_or_else(|_| uri.to_owned());

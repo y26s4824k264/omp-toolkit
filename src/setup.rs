@@ -1389,7 +1389,7 @@ fn build_antigravity_plugin_manifest() -> Value {
         "name": PLUGIN_DIR_NAME,
         "displayName": "OMP Code Intelligence",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Self-sufficient native Oh My Pi MCP suite (15 tools): zero-embedding incremental repo_index (map/symbols/rank/references), smart_read with ReadLedger dedup & hashline tags (selectors/JSON/SQLite/archives/PDF/.ipynb), tree-sitter folded reading & block expansion, full-repo AST search/refactor, multi-mode batch_edit with auto-generated guard, persistent LSP, embedded Bash 5.3 shell with auto-minimizer & safety guard, persistent Python/JS Code-Mode eval, SQLite FTS5 memory with blake3 staleness tracking, clean web_read, SessionStart snapshot hook, DAP debugging, and Git conflict resolver.",
+        "description": "Self-sufficient native Oh My Pi MCP suite (14 tools): zero-embedding incremental repo_index (map/symbols/rank/references), smart_read with ReadLedger dedup & hashline tags (selectors/JSON/SQLite/archives/PDF/.ipynb), tree-sitter folded reading & block expansion, full-repo AST search/refactor, multi-mode batch_edit with auto-generated guard, persistent LSP, embedded Bash 5.3 shell with auto-minimizer & safety guard, persistent Python/JS Code-Mode eval, SQLite FTS5 memory with blake3 staleness tracking, SessionStart snapshot hook, DAP debugging, and Git conflict resolver.",
         "repository": "https://github.com/y26s4824k264/omp-toolkit",
         "suggestedPrompts": [
             "Use code_summary and code_outline to inspect the architecture of this module without dumping full files",
@@ -1402,7 +1402,7 @@ fn build_antigravity_plugin_manifest() -> Value {
 fn antigravity_rules_markdown() -> &'static str {
     r#"# OMP Code Intelligence & Context Hygiene
 
-Default to `omp` MCP tools for all in-repo code reading, search, editing, and shell work (`root` = absolute project/worktree path, `file` = project-relative path; all 15 tools enforce `<=8.5 KB` inline spill budgeting). Reserve native `read_file` strictly for images/multimodal files or out-of-root `spill_path` logs, and native `run_command` for long-running/background processes:
+Default to `omp` MCP tools for all in-repo code reading, search, editing, and shell work (`root` = absolute project/worktree path, `file` = project-relative path; all 14 tools enforce `<=8.5 KB` inline spill budgeting). Reserve native `read_file` strictly for images/multimodal files or out-of-root `spill_path` logs, and native `run_command` for long-running/background processes:
 
 ## Tool Routing
 - **Locate symbols, references & unfamiliar modules FIRST (`repo_index`)**: prefer `repo_index(action="symbols" | "rank" | "references" | "map")` **before** running broad `rg`/shell scans (external SQLite+FTS5 cache with `stat`+`blake3` fast-skip).
@@ -1414,8 +1414,8 @@ Default to `omp` MCP tools for all in-repo code reading, search, editing, and sh
 - **IDE semantics & autonomous LSP (`lsp`)**: `smart_read`/`code_summary` silently pre-warm matching local language servers in the background, and `batch_edit`/`ast_edit` automatically return warm `lsp_diagnostics` after writes (pass `diagnostics: false` to skip). If you ever edit source code via native `edit_file`/`write_file`, automatically run `lsp(action="diagnostics")` on modified files before finishing. Also use `lsp` for `definition`, `references`, `hover`, `implementation`, `workspace_symbols`, `code_actions`, `reload`, and `rename`/`rename_file` (`apply: false` preview first).
 - **Persistent & batch shell (`shell`)**: stateful sessions (`cd`/env), concurrent batch `commands` (up to 12 in-process `rg`/`fd`/`jq`/`sed`/`grep`/`awk`/`perl`/`git`), auto-minimizer, and AST destructive-command guard.
 - **Autonomous cross-session memory (`memory` — mandatory end-of-task check)**: `SessionStart` injects top project memories and `PreInvocation` auto-recalls prompt-relevant memories once per user message. **Before finishing any non-trivial bugfix, architecture/workflow discovery, or user correction — without waiting to be asked** — call `memory(action="retain", root=..., title=..., kind=..., content=..., files=[...])` (upserts by title). When an injected memory is marked `[stale]` and you inspect its files, update it via `memory(action="edit")` (or `forget` if obsolete).
-- **On-demand specialized tools (`call_mcp_tool`)**: `ast_grep` & `ast_edit` (repo-wide structural AST search & rewrite; preview `apply: false` first), `eval` (persistent Python 3 / JS Code Mode with `omp.*` helpers), `code_outline`, `web_read` (clean Markdown web/arXiv/PDF docs), `debug` (live DAP), `minimize_output`, and `git_conflicts`.
-- **Fallback without MCP**: run the local `omp-toolkit` CLI (`index|read|summary|outline|ast-grep|ast-edit|batch-edit|lsp|shell|eval|memory|web|minimize|conflicts`).
+- **On-demand specialized tools (`call_mcp_tool`)**: `ast_grep` & `ast_edit` (repo-wide structural AST search & rewrite; preview `apply: false` first), `eval` (persistent Python 3 / JS Code Mode with `omp.*` helpers), `code_outline`, `debug` (live DAP), `minimize_output`, and `git_conflicts`.
+- **Fallback without MCP**: run the local `omp-toolkit` CLI (`index|read|summary|outline|ast-grep|ast-edit|batch-edit|lsp|shell|eval|memory|minimize|conflicts`).
 
 ## Smart Image & Multimodal Hygiene (`>150k` TTFT Cliff)
 - Direct image reads are fine in **`<150k`-token sessions** for **1–2 UI/design screenshots** needing pixel-accurate judgment (suggest `/compact` before transitioning into long coding).
@@ -1440,19 +1440,18 @@ fn antigravity_skill_markdown() -> &'static str {
     r#"---
 name: omp-code-intelligence
 description: >-
-  Use the local `omp` MCP server (self-sufficient Oh My Pi v2.1 extraction, 15 tools) for zero-embedding
+  Use the local `omp` MCP server (self-sufficient Oh My Pi v2.1 extraction, 14 tools) for zero-embedding
   incremental repo indexing (`repo_index`: map, symbols, lexical IDF rank, references), anti-repeat-read
   multi-source reading (`smart_read`, `code_summary`, `code_outline` with ReadLedger dedup/diff & hashline
   tags), full-repository AST search/refactor (`ast_grep`, `ast_edit`), multi-mode atomic editing with
   auto-generated guard (`batch_edit`), persistent LSP (`lsp`), embedded Bash 5.3 (`shell`), persistent
   Python/JS Code Mode (`eval`), cross-session SQLite FTS5 memory with blake3 staleness tracking (`memory`),
-  clean web/PDF extraction (`web_read`), live DAP (`debug`), log compression (`minimize_output`), and
-  Git merge conflict resolution (`git_conflicts`).
+  live DAP (`debug`), log compression (`minimize_output`), and Git merge conflict resolution (`git_conflicts`).
 ---
 
 # OMP Code Intelligence Workflow
 
-Default to the self-sufficient `omp` MCP server (all 15 tools enforce `<=8.5 KB` inline spill budgeting) for all in-repo source reading, search, editing, and shell tasks; reserve native `read_file` strictly for images/multimodal files and out-of-root `spill_path` logs. Check the `[omp-toolkit startup snapshot]` injected by `SessionStart` (Git status, project markers, cached index stats, top project memories, nested `AGENTS.md`) before issuing redundant `ls` or `git status` commands.
+Default to the self-sufficient `omp` MCP server (all 14 tools enforce `<=8.5 KB` inline spill budgeting) for all in-repo source reading, search, editing, and shell tasks; reserve native `read_file` strictly for images/multimodal files and out-of-root `spill_path` logs. Check the `[omp-toolkit startup snapshot]` injected by `SessionStart` (Git status, project markers, cached index stats, top project memories, nested `AGENTS.md`) before issuing redundant `ls` or `git status` commands.
 
 ## When to reach for each tool
 
@@ -1473,10 +1472,9 @@ Default to the self-sufficient `omp` MCP server (all 15 tools enforce `<=8.5 KB`
 5. **IDE semantics & cross-file renames (`lsp`)**
    - Call `lsp` (`status`, `diagnostics`, `definition`, `references`, `hover`, `type_definition`, `implementation`, `symbols`, `workspace_symbols`, `code_actions`, `reload`, `rename`, `rename_file`).
 6. **Persistent & auto-minimized embedded Bash 5.3 (`shell`) & Stateful Code Mode (`eval`)**
-   - Use `shell` for stateful sessions or concurrent batch `commands` (up to 12); use `eval` (`py`/`js`) to collapse multi-turn orchestration via `omp.repo_index`, `omp.smart_read`, `omp.memory`, `omp.web_read`, `omp.outline`, `omp.summary`, `omp.ast_grep`, `omp.ast_edit`, `omp.batch_edit`, `omp.lsp`, `omp.shell`, `omp.read`, `omp.minimize`, `omp.git_conflicts`.
-7. **Cross-session knowledge (`memory`) & clean web/PDF reading (`web_read`)**
+   - Use `shell` for stateful sessions or concurrent batch `commands` (up to 12); use `eval` (`py`/`js`) to collapse multi-turn orchestration via `omp.repo_index`, `omp.smart_read`, `omp.memory`, `omp.outline`, `omp.summary`, `omp.ast_grep`, `omp.ast_edit`, `omp.batch_edit`, `omp.lsp`, `omp.shell`, `omp.read`, `omp.minimize`, `omp.git_conflicts`.
+7. **Cross-session knowledge (`memory`)**
    - Save durable architecture/convention/pitfall notes with `memory(action="retain", files=[...])` and recall them in future sessions (changed source files are automatically flagged as `stale_files`).
-   - Use `web_read(url=...)` or `web_read(html=...)` to extract clean Markdown from web docs, feeds, GitHub, and arXiv/PDF URLs.
 8. **Live debugging, log compression & Git merge conflicts**
    - Use `debug`, `minimize_output`, and `git_conflicts` on demand.
 "#
@@ -1783,7 +1781,6 @@ mod tests {
             "code_outline",
             "ast_edit",
             "eval",
-            "web_read",
             "debug",
             "git_conflicts",
             "minimize_output",

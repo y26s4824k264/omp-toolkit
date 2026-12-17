@@ -239,7 +239,7 @@ pub fn execute(input: RepoIndexInput) -> Result<Value> {
 
 /// Fast read-only cached index hint for `session-start` hook (never indexes on startup).
 pub fn read_cached_map_hint(workspace_dir: &Path, max_bytes: usize) -> Option<String> {
-    let canonical = workspace_dir.canonicalize().ok()?;
+    let canonical = crate::path_guard::canonicalize_clean(workspace_dir).ok()?;
     let conn = db::open_ro_existing(&canonical).ok()??;
     rank::read_cached_map_hint(&conn, max_bytes)
 }

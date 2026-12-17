@@ -333,7 +333,7 @@ while True:
 #[tokio::test]
 async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
+    let root = omp_toolkit::path_guard::canonicalize_clean(temp.path())?;
     fs::write(
         root.join("demo.rs"),
         "pub fn compute(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    let c = b + 3;\n    let d = c + 4;\n    old_fn(d)\n}\n",
@@ -348,7 +348,7 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
 
     let mut mcp = McpHarness::spawn().await?;
 
-    // 1. Verify exact 15-tool surface
+    // 1. Verify exact 14-tool surface
     let list = mcp.request("tools/list", json!({})).await?;
     let mut names: Vec<&str> = list["tools"]
         .as_array()
@@ -374,7 +374,6 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
             "repo_index",
             "shell",
             "smart_read",
-            "web_read",
         ]
     );
 
@@ -798,7 +797,7 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
 #[tokio::test]
 async fn mcp_v21_repo_index_smart_read_ledger_hashline_memory_web_and_eval() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
+    let root = omp_toolkit::path_guard::canonicalize_clean(temp.path())?;
     let cache_dir = tempfile::tempdir()?;
     let index_dir = cache_dir.path().join("idx");
     let mem_db = cache_dir.path().join("memory.sqlite");
@@ -954,20 +953,7 @@ async fn mcp_v21_repo_index_smart_read_ledger_hashline_memory_web_and_eval() -> 
     )?;
     assert_eq!(mem_recalled["items"][0]["stale_files"][0], "src/api.rs");
 
-    // 4. web_read offline HTML rendering
-    let web_res: Value = serde_json::from_str(
-        &mcp.call_tool(
-            "web_read",
-            json!({
-                "html": "<html><head><title>Doc</title></head><body><main><article><h1>Title</h1><p>Clean reader markdown paragraph.</p></article></main></body></html>"
-            }),
-        )
-        .await?,
-    )?;
-    assert_eq!(web_res["ok"], true);
-    assert!(web_res["content"].as_str().unwrap().contains("Clean reader markdown"));
-
-    // 5. eval Python bridge calling omp.repo_index & omp.memory
+    // 4. eval Python bridge calling omp.repo_index & omp.memory
     let eval_res: Value = serde_json::from_str(
         &mcp.call_tool(
             "eval",
@@ -984,7 +970,7 @@ async fn mcp_v21_repo_index_smart_read_ledger_hashline_memory_web_and_eval() -> 
 
     mcp.close().await?;
 
-    // 6. session-start surfaces nested AGENTS.md + cached repo index + project memory!
+    // 5. session-start surfaces nested AGENTS.md + cached repo index + project memory!
     let mut hook = Command::new(env!("CARGO_BIN_EXE_omp-toolkit"))
         .arg("session-start")
         .env("OMP_INDEX_DIR", &index_dir)

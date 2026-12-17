@@ -411,7 +411,7 @@ fn read_notebook_file(
     Ok(rendered)
 }
 
-/// Public helper shared with `web_read` for converting PDF bytes to Markdown with optional page slicing.
+/// Convert PDF bytes to Markdown with optional page slicing.
 pub fn convert_pdf_bytes_to_markdown(
     bytes: &[u8],
     pages_selector: Option<&str>,

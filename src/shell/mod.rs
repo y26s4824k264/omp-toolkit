@@ -572,8 +572,7 @@ fn resolve_cwd_in_root(root: &Path, candidate: &Path) -> Result<PathBuf> {
     } else {
         root.join(candidate)
     };
-    let canonical = joined
-        .canonicalize()
+    let canonical = crate::path_guard::canonicalize_clean(&joined)
         .with_context(|| format!("resolve shell cwd {}", joined.display()))?;
     ensure!(
         canonical.is_dir(),

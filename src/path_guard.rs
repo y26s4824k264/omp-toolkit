@@ -2,6 +2,7 @@
 //! across AST, LSP, DAP, and output-minimization modules.
 
 use std::{
+    borrow::Cow,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -9,10 +10,41 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use regex::RegexBuilder;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim_str(s: &str) -> Cow<'_, str> {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return Cow::Owned(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(s)
+}
+
+/// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\...` -> `\\...`)
+/// returned by `std::fs::canonicalize()` so paths match `omp-edit`, `omp-shell`, LSP URIs,
+/// and child runtimes consistently on Windows.
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            let stripped = strip_windows_verbatim_str(s);
+            if matches!(stripped, Cow::Owned(_)) || stripped.len() != s.len() {
+                return PathBuf::from(stripped.as_ref());
+            }
+        }
+    }
+    path
+}
+
+/// Canonicalize `path` and strip any Windows `\\?\` verbatim prefix.
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(strip_windows_verbatim)
+}
+
 /// Resolve and validate an absolute project root directory.
 pub fn resolve_root(root: &Path) -> Result<PathBuf> {
-    let canonical = root
-        .canonicalize()
+    let canonical = canonicalize_clean(root)
         .with_context(|| format!("resolve project root {}", root.display()))?;
     ensure!(
         canonical.is_dir(),
@@ -30,21 +62,21 @@ pub fn resolve_root(root: &Path) -> Result<PathBuf> {
 /// Resolve a file or directory inside `root` (relative to `root` or already inside `root`),
 /// forbidding `.git` traversal and escapes outside `root`.
 pub fn resolve_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
+    let clean_root = strip_windows_verbatim(root.to_path_buf());
     let joined = if input.is_absolute() {
         input.to_path_buf()
     } else {
-        root.join(input)
+        clean_root.join(input)
     };
-    let canonical = joined
-        .canonicalize()
+    let canonical = canonicalize_clean(&joined)
         .with_context(|| format!("resolve path {}", input.display()))?;
     ensure!(
-        canonical.starts_with(root),
+        canonical.starts_with(&clean_root),
         "path escapes project root: {}",
         input.display()
     );
     ensure!(
-        !contains_git_dir(&canonical, root),
+        !contains_git_dir(&canonical, &clean_root),
         "access to .git metadata is not allowed: {}",
         input.display()
     );
@@ -64,10 +96,11 @@ pub fn resolve_file_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
 
 /// Resolve a destination path inside `root` whose leaf file may not exist yet.
 pub fn resolve_new_path_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
+    let clean_root = strip_windows_verbatim(root.to_path_buf());
     let candidate = if input.is_absolute() {
         input.to_path_buf()
     } else {
-        root.join(input)
+        clean_root.join(input)
     };
     let mut normalized = PathBuf::new();
     for comp in candidate.components() {
@@ -89,17 +122,16 @@ pub fn resolve_new_path_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
     let file_name = normalized
         .file_name()
         .with_context(|| format!("destination missing file name: {}", input.display()))?;
-    let canonical_parent = parent
-        .canonicalize()
+    let canonical_parent = canonicalize_clean(parent)
         .with_context(|| format!("destination parent does not exist: {}", parent.display()))?;
     ensure!(
-        canonical_parent.starts_with(root),
+        canonical_parent.starts_with(&clean_root),
         "destination escapes project root: {}",
         input.display()
     );
     let final_path = canonical_parent.join(file_name);
     ensure!(
-        !contains_git_dir(&final_path, root),
+        !contains_git_dir(&final_path, &clean_root),
         "cannot write into .git directory: {}",
         input.display()
     );
@@ -109,10 +141,11 @@ pub fn resolve_new_path_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
 /// Resolve a destination path inside `root` whose parent directories and leaf file
 /// may not exist yet (for `batch_edit` create mode). Does not touch disk.
 pub fn resolve_creatable_path_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
+    let clean_root = strip_windows_verbatim(root.to_path_buf());
     let candidate = if input.is_absolute() {
         input.to_path_buf()
     } else {
-        root.join(input)
+        clean_root.join(input)
     };
     let mut normalized = PathBuf::new();
     for comp in candidate.components() {
@@ -154,11 +187,10 @@ pub fn resolve_creatable_path_in_root(root: &Path, input: &Path) -> Result<PathB
         "destination parent is not a directory: {}",
         cur.display()
     );
-    let canonical_ancestor = cur
-        .canonicalize()
+    let canonical_ancestor = canonicalize_clean(&cur)
         .with_context(|| format!("resolve destination ancestor {}", cur.display()))?;
     ensure!(
-        canonical_ancestor.starts_with(root),
+        canonical_ancestor.starts_with(&clean_root),
         "destination escapes project root: {}",
         input.display()
     );
@@ -169,7 +201,7 @@ pub fn resolve_creatable_path_in_root(root: &Path, input: &Path) -> Result<PathB
     }
     final_path.push(file_name);
     ensure!(
-        !contains_git_dir(&final_path, root),
+        !contains_git_dir(&final_path, &clean_root),
         "cannot write into .git directory: {}",
         input.display()
     );
@@ -178,7 +210,9 @@ pub fn resolve_creatable_path_in_root(root: &Path, input: &Path) -> Result<PathB
 
 /// Format a path relative to `root` with forward slashes for display & patches.
 pub fn display_relative(root: &Path, absolute: &Path) -> String {
-    let rel = absolute.strip_prefix(root).unwrap_or(absolute);
+    let clean_root = strip_windows_verbatim(root.to_path_buf());
+    let clean_abs = strip_windows_verbatim(absolute.to_path_buf());
+    let rel = clean_abs.strip_prefix(&clean_root).unwrap_or(&clean_abs);
     let mut parts = Vec::new();
     for comp in rel.components() {
         if let Component::Normal(s) = comp {
@@ -220,9 +254,10 @@ fn contains_git_dir(path: &Path, root: &Path) -> bool {
 
 /// Convert a canonical filesystem path into a standard `file://` URI (RFC 8089).
 pub fn path_to_file_uri(path: &Path) -> Result<String> {
-    let raw = path
+    let clean = strip_windows_verbatim(path.to_path_buf());
+    let raw = clean
         .to_str()
-        .with_context(|| format!("non-UTF-8 path cannot form file URI: {}", path.display()))?;
+        .with_context(|| format!("non-UTF-8 path cannot form file URI: {}", clean.display()))?;
     let normalized = raw.replace('\\', "/");
     let mut out = String::with_capacity(normalized.len() + 16);
     if normalized.starts_with('/') {
@@ -482,5 +517,23 @@ mod tests {
         assert!(resolve_creatable_path_in_root(&root, Path::new(".git/config")).is_err());
         assert!(resolve_creatable_path_in_root(&root, Path::new("sub/.git/hooks/pre-commit")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\demo\repo"),
+            r"C:\Users\demo\repo"
+        );
+        assert_eq!(strip_windows_verbatim_str(r"\\?\C:\"), r"C:\");
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\file.rs"),
+            r"\\server\share\file.rs"
+        );
+        assert_eq!(strip_windows_verbatim_str("/tmp/demo"), "/tmp/demo");
+        assert_eq!(
+            strip_windows_verbatim_str(r"C:\Users\demo"),
+            r"C:\Users\demo"
+        );
     }
 }

@@ -31,7 +31,6 @@ use crate::{
     repo_index::{self, RepoIndexInput},
     shell::{self, ShellInput, ShellPool},
     smart_read::{self, SmartReadInput},
-    web_read::{self, WebReadInput},
 };
 use omp_edit::store::EditStore;
 
@@ -206,14 +205,6 @@ async fn dispatch(
         "memory" => {
             let input: MemoryInput = serde_json::from_value(obj)?;
             tokio::task::spawn_blocking(move || memory::execute(input)).await?
-        }
-        "web_read" => {
-            let mut m = obj;
-            if let Some(map) = m.as_object_mut() {
-                map.remove("root");
-            }
-            let input: WebReadInput = serde_json::from_value(m)?;
-            web_read::execute(input).await
         }
         "outline" => {
             let input: OutlineInput = serde_json::from_value(obj)?;

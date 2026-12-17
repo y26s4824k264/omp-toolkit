@@ -8,7 +8,6 @@
 //! - Embedded Bash 5.3 / Zsh 5.9 persistent & batch shell with auto-minimizer (`shell`)
 //! - Persistent cross-platform Python/JS Code-Mode REPL with in-process `omp.*` bridge (`eval`)
 //! - Cross-session SQLite FTS5 project & global memory with `blake3` staleness tracking (`memory`)
-//! - Clean web page, feed & PDF URL reader powered by `omp-web` + `pdf-inspector` (`web_read`)
 //! - Persistent cross-platform DAP debugger (`debug`)
 //! - Standalone command output minimizer (`minimize_output`)
 //! - Full-repository Git merge conflict scanner & structured resolver (`git_conflicts`)
@@ -32,4 +31,3 @@ pub mod session_start;
 pub mod setup;
 pub mod shell;
 pub mod smart_read;
-pub mod web_read;
