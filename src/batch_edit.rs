@@ -527,12 +527,17 @@ async fn execute_omp_edit_mode(
         .map_err(|err| anyhow!("{err}"))?;
 
     let mut files_changed = 0usize;
+    let mut files_failed = 0usize;
     let mut results = Vec::with_capacity(outcome.files.len());
     let mut changed_paths: Vec<PathBuf> = Vec::new();
     for file in outcome.files {
         let changed = file.op != FileOp::Noop;
         if changed {
             files_changed += 1;
+        }
+        let has_rejection = file.rejection.is_some();
+        if has_rejection {
+            files_failed += 1;
         }
         let target_loc = file
             .move_to
@@ -548,12 +553,30 @@ async fn execute_omp_edit_mode(
                 store_handle.head_hash(&Location::Disk(target_loc))
             })
         };
+        let status = if has_rejection {
+            if !changed {
+                "rejected"
+            } else if dry_run {
+                "dry_run"
+            } else {
+                "partial"
+            }
+        } else if !changed {
+            "unchanged"
+        } else if dry_run {
+            "dry_run"
+        } else {
+            file.op.as_str()
+        };
         let mut entry = json!({
             "path": file.display,
             "op": file.op.as_str(),
-            "status": if !changed { "unchanged" } else if dry_run { "dry_run" } else { file.op.as_str() },
+            "status": status,
             "parse_regressed": file.parse_regressed,
         });
+        if let Some(rejection) = file.rejection {
+            entry["rejection"] = json!(rejection);
+        }
         if let Some(tag) = new_tag {
             entry["new_tag"] = json!(tag);
         }
@@ -573,7 +596,7 @@ async fn execute_omp_edit_mode(
         "mode": edit_mode.as_str(),
         "dry_run": dry_run,
         "files_changed": files_changed,
-        "files_failed": 0,
+        "files_failed": files_failed,
         "results": results,
     });
 
@@ -583,7 +606,7 @@ async fn execute_omp_edit_mode(
         &mut response,
         dry_run,
         files_changed,
-        0,
+        files_failed,
         input.verify.as_deref(),
         input.verify_timeout_sec,
     )
