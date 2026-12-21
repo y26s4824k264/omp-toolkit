@@ -188,14 +188,15 @@ Uses `omp-xfs` parallel gitignore-aware walking to detect strict column-0 Git co
 
 ## 12. `repo_index` — Zero-Embedding Incremental Repository Index
 
-Maintains an external SQLite+FTS5 symbol & import cache under `~/.cache/omp-toolkit/indexes/` (keyed by canonical root, fast-skipping unchanged files via `(mtime, size, blake3)`) with zero embedding models or repo pollution:
-- `map`: centrality-ranked architectural Repo Map (supports `path`, `languages`, `focus_files`, `focus_query`, `max_bytes`).
-- `symbols`: sub-millisecond cross-repo symbol lookup (exact/prefix/camelCase/FTS5, filterable by `kind`, `exported_only`, `path`, `languages`).
-- `rank`: OMP `jfind`-style zero-embedding lexical IDF file & passage window ranking (`query` / `keywords`, contiguous ±3-line snippets tagged with `enclosing_symbol`).
-- `references`: fast static cross-file symbol usages without LSP startup.
+Maintains an external SQLite+FTS5 AST-chunk, symbol & import cache under `~/.cache/omp-toolkit/indexes/` (keyed by canonical root, fast-skipping unchanged files via `(mtime, size, blake3)`) with zero embedding models or repo pollution:
+- `search`: one-stop multi-way Reciprocal Rank Fusion (RRF) fusing AST-chunk BM25F (`chunks_search`, with `camelCase`/`snake_case` + CJK 2-char bigrams), cross-repo symbols (`symbols_search`), and zero-wait warm `LspPool` `workspace/symbol` hits (`<= 250ms`, never starting cold servers), returning ready-to-read AST block spans (`start_line..end_line`).
+- `map`: architectural Repo Map ranked by a directed Def->Ref dependency graph & Personalized PageRank (supports `path`, `languages`, `focus_files`, `focus_query`, `max_bytes`).
+- `symbols`: sub-millisecond cross-repo symbol lookup (exact/prefix/camelCase/CJK/FTS5, filterable by `kind`, `exported_only`, `path`, `languages`).
+- `rank`: `<5ms` AST-chunk BM25F file & passage window ranking (`query` / `keywords`, reading only top-K winning files from disk).
+- `references`: fast static cross-file symbol usages without LSP startup (uncapped up to 4,096 unique identifiers per file).
 - `refresh` / `status` / `clear`: cache maintenance.
 
-**CLI**: `omp-toolkit index map --root .`, `omp-toolkit index symbols --query "OmpMcpServer"`, `omp-toolkit index rank --query "ReadLedger diff"`
+**CLI**: `omp-toolkit index search --query "ReadLedger diff"`, `omp-toolkit index map --root . --focus-query "repo_index"`, `omp-toolkit index symbols --query "OmpMcpServer"`
 
 ---
 

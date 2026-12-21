@@ -186,7 +186,7 @@ async fn dispatch(
     match req.method.as_str() {
         "repo_index" => {
             let input: RepoIndexInput = serde_json::from_value(obj)?;
-            tokio::task::spawn_blocking(move || repo_index::execute(input)).await?
+            repo_index::execute_async(input, Some(&lsp_pool)).await
         }
         "smart_read" => {
             let input: SmartReadInput = serde_json::from_value(obj)?;

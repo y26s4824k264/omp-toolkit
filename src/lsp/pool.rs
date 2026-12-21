@@ -148,6 +148,31 @@ impl LspPool {
         Ok(started)
     }
 
+    /// Return currently live warm clients whose `workspace_root` matches or encloses `canonical_root`.
+    /// Never starts or blocks on cold language servers.
+    pub async fn warm_clients_for_root(
+        &self,
+        canonical_root: &Path,
+    ) -> Vec<(String, Arc<LspClient>)> {
+        let target = crate::path_guard::canonicalize_clean(canonical_root)
+            .unwrap_or_else(|_| canonical_root.to_path_buf());
+        let mut guard = self.clients.lock().await;
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (k, entry) in guard.iter_mut() {
+            if entry.client.is_dead() {
+                continue;
+            }
+            let ws = crate::path_guard::canonicalize_clean(&k.workspace_root)
+                .unwrap_or_else(|_| k.workspace_root.clone());
+            if ws == target || target.starts_with(&ws) || ws.starts_with(&target) {
+                entry.last_used = now;
+                out.push((k.server_name.clone(), Arc::clone(&entry.client)));
+            }
+        }
+        out
+    }
+
     /// List currently warm server instances in the pool.
     pub async fn active_servers(&self) -> Vec<ActiveServerInfo> {
         let snapshot: Vec<(PoolKey, Arc<LspClient>, u64, Option<u64>)> = {

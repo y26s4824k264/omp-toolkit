@@ -375,6 +375,37 @@ impl LspClient {
         Ok(())
     }
 
+    /// Open (`didOpen` from disk) every existing `file://` URI in `uris` that is not yet open in
+    /// this client. Returns `true` if at least one previously unopened file was opened, signaling
+    /// the caller to re-issue `textDocument/rename` so edit ranges reflect disk text rather than
+    /// a stale background server index (#23553).
+    pub async fn open_unopened_uris(&self, uris: &[String]) -> bool {
+        let mut opened = false;
+        for raw_uri in uris {
+            if !raw_uri.starts_with("file://") {
+                continue;
+            }
+            let Ok(path) = crate::path_guard::file_uri_to_path(raw_uri) else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(canonical_uri) = path_to_file_uri(&path) else {
+                continue;
+            };
+            if self.open_docs.lock().await.contains_key(&canonical_uri) {
+                continue;
+            }
+            if self.sync_file(&path).await.is_ok()
+                && self.open_docs.lock().await.contains_key(&canonical_uri)
+            {
+                opened = true;
+            }
+        }
+        opened
+    }
+
     pub async fn close_uri(&self, uri: &str) {
         let removed = self.open_docs.lock().await.remove(uri).is_some();
         if removed {

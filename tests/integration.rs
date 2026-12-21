@@ -831,7 +831,7 @@ async fn mcp_v21_repo_index_smart_read_ledger_hashline_memory_web_and_eval() -> 
     ])
     .await?;
 
-    // 1. repo_index: map, symbols, rank, references
+    // 1. repo_index: map, symbols, rank, search, references
     let map: Value = serde_json::from_str(
         &mcp.call_tool("repo_index", json!({ "root": root, "action": "map" }))
             .await?,
@@ -856,6 +856,16 @@ async fn mcp_v21_repo_index_smart_read_ledger_hashline_memory_web_and_eval() -> 
         .await?,
     )?;
     assert_eq!(ranked["hits"][0]["file"], "src/engine.rs");
+
+    let searched: Value = serde_json::from_str(
+        &mcp.call_tool(
+            "repo_index",
+            json!({ "root": root, "action": "search", "query": "calculate_discount", "refresh": false }),
+        )
+        .await?,
+    )?;
+    assert_eq!(searched["hits"][0]["file"], "src/engine.rs");
+    assert_eq!(searched["hits"][0]["symbol"], "calculate_discount");
 
     let refs: Value = serde_json::from_str(
         &mcp.call_tool(
@@ -997,5 +1007,172 @@ async fn mcp_v21_repo_index_smart_read_ledger_hashline_memory_web_and_eval() -> 
     assert!(snap.contains("Order Discount Flow"), "{snap}");
     assert!(snap.len() <= 2_400, "len {}", snap.len());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn lsp_rename_opens_unopened_externally_edited_targets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = omp_toolkit::path_guard::canonicalize_clean(dir.path())?;
+
+    let api_path = root.join("api.mock");
+    let consumer_path = root.join("consumer.mock");
+    let initial_api = "fn record_task() { 1 }\n";
+    let initial_consumer = "use api::record_task;\nlet v = record_task();\n";
+    fs::write(&api_path, initial_api)?;
+    fs::write(&consumer_path, initial_consumer)?;
+
+    let script = r#"#!/usr/bin/env python3
+import json, pathlib, re, sys
+
+docs = {}
+root = pathlib.Path(sys.argv[1]).resolve()
+stale_index = {}
+for name in ("api.mock", "consumer.mock"):
+    p = (root / name).resolve()
+    stale_index[p.as_uri()] = p.read_text(encoding="utf-8")
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "renameProvider": True,
+                    "definitionProvider": True
+                }
+            }
+        })
+    elif method == "textDocument/didOpen":
+        td = params["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = params["textDocument"]["uri"]
+        docs[uri] = params["contentChanges"][-1]["text"]
+    elif method == "textDocument/definition":
+        uri = params["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"uri": uri, "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 14}}}})
+    elif method == "textDocument/rename":
+        new_name = params["newName"]
+        changes = {}
+        for uri, indexed_text in stale_index.items():
+            text = docs.get(uri, indexed_text)
+            edits = []
+            for lno, line in enumerate(text.splitlines()):
+                for m in re.finditer(r"\brecord_task\b", line):
+                    edits.append({
+                        "range": {
+                            "start": {"line": lno, "character": m.start()},
+                            "end": {"line": lno, "character": m.end()},
+                        },
+                        "newText": new_name,
+                    })
+            if edits:
+                changes[uri] = edits
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"changes": changes}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        break
+"#;
+    let script_path = root.join("mock_rename_lsp.py");
+    fs::write(&script_path, script)?;
+    fs::write(
+        root.join(".lsp.json"),
+        serde_json::to_string_pretty(&json!({
+            "servers": {
+                "mock-rename-lsp": {
+                    "command": python_executable(),
+                    "args": [script_path.to_string_lossy(), root.to_string_lossy()],
+                    "fileTypes": [".mock"],
+                    "rootMarkers": [".lsp.json"]
+                }
+            }
+        }))?,
+    )?;
+
+    let pool = omp_toolkit::lsp::pool::LspPool::new();
+
+    // Warm the mock LSP by opening ONLY api.mock (consumer.mock remains unopened in server's stale index).
+    let _ = omp_toolkit::lsp::execute(
+        &pool,
+        omp_toolkit::lsp::LspInput {
+            root: root.clone(),
+            action: "definition".into(),
+            file: Some("api.mock".into()),
+            files: None,
+            line: Some(1),
+            column: Some(4),
+            symbol: None,
+            query: None,
+            new_name: None,
+            apply: None,
+            timeout_sec: Some(10),
+        },
+    )
+    .await?;
+
+    // Externally edit consumer.mock on disk (prepending 4 comment lines) while it is NOT open in LSP.
+    let prefix = "// external comment 1\n// external comment 2\n// external comment 3\n// external comment 4\n";
+    fs::write(&consumer_path, format!("{prefix}{initial_consumer}"))?;
+
+    // Issue rename from api.mock: omp-toolkit must open consumer.mock from disk and re-request rename (#23553).
+    let res = omp_toolkit::lsp::execute(
+        &pool,
+        omp_toolkit::lsp::LspInput {
+            root: root.clone(),
+            action: "rename".into(),
+            file: Some("api.mock".into()),
+            files: None,
+            line: Some(1),
+            column: None,
+            symbol: Some("record_task".into()),
+            query: None,
+            new_name: Some("save_task".into()),
+            apply: Some(true),
+            timeout_sec: Some(10),
+        },
+    )
+    .await?;
+    assert_eq!(res["applied"], true, "{res}");
+
+    let updated_api = fs::read_to_string(&api_path)?;
+    let updated_consumer = fs::read_to_string(&consumer_path)?;
+    assert_eq!(updated_api, "fn save_task() { 1 }\n");
+    assert_eq!(
+        updated_consumer,
+        format!("{prefix}use api::save_task;\nlet v = save_task();\n")
+    );
+
+    pool.shutdown_all().await;
     Ok(())
 }

@@ -397,29 +397,50 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                     input.symbol.as_deref(),
                 )?;
                 client.wait_for_index(timeout.min(Duration::from_secs(10))).await;
-                match client
-                    .request(
-                        "textDocument/rename",
-                        json!({
-                            "textDocument": { "uri": doc.uri },
-                            "position": { "line": l, "character": c },
-                            "newName": new_name,
-                        }),
-                        timeout,
-                    )
-                    .await
-                {
-                    Ok(edit_val) => {
-                        let by_uri = collect_workspace_edits(&[edit_val])?;
-                        let apply = input.apply.unwrap_or(false);
-                        let mut res = apply_or_preview_workspace_edits(&root, by_uri, None, apply)?;
-                        res["server"] = json!(srv.def.name);
-                        if apply {
-                            let _ = client.reconcile_open_files().await;
+                // Ranges for files the server has not opened come from its background index,
+                // which may predate external edits. Open any unopened edit targets from disk and
+                // re-request rename until all touched files are computed against disk text (#23553).
+                let mut last_by_uri = None;
+                let mut rename_err = None;
+                for _attempt in 0..4 {
+                    match client
+                        .request(
+                            "textDocument/rename",
+                            json!({
+                                "textDocument": { "uri": doc.uri },
+                                "position": { "line": l, "character": c },
+                                "newName": new_name,
+                            }),
+                            timeout,
+                        )
+                        .await
+                    {
+                        Ok(edit_val) => {
+                            let by_uri = collect_workspace_edits(&[edit_val])?;
+                            let uris: Vec<String> = by_uri.keys().cloned().collect();
+                            last_by_uri = Some(by_uri);
+                            if uris.is_empty() || !client.open_unopened_uris(&uris).await {
+                                break;
+                            }
                         }
-                        return Ok(res);
+                        Err(e) => {
+                            rename_err = Some(e);
+                            break;
+                        }
                     }
-                    Err(e) => failures.push(format!("{}: {e:#}", srv.def.name)),
+                }
+                if let Some(e) = rename_err {
+                    failures.push(format!("{}: {e:#}", srv.def.name));
+                    continue;
+                }
+                if let Some(by_uri) = last_by_uri {
+                    let apply = input.apply.unwrap_or(false);
+                    let mut res = apply_or_preview_workspace_edits(&root, by_uri, None, apply)?;
+                    res["server"] = json!(srv.def.name);
+                    if apply {
+                        let _ = client.reconcile_open_files().await;
+                    }
+                    return Ok(res);
                 }
             }
             bail!(
@@ -549,6 +570,153 @@ async fn get_or_start_server(
             .await;
     }
     pool.get_or_start(srv, timeout, idle_timeout).await
+}
+
+#[derive(Debug, Clone)]
+pub struct WarmLspSymbol {
+    pub rel_path: String,
+    pub name: String,
+    pub container: Option<String>,
+    pub kind: Option<u64>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub server: String,
+}
+
+/// Query already-warm language servers for `workspace/symbol` with a strict sub-second budget
+/// (e.g. 250ms). Returns empty immediately (`0ms`) when no language server is warm for `root`.
+pub async fn query_warm_workspace_symbols(
+    pool: &LspPool,
+    root: &Path,
+    query: &str,
+    budget: Duration,
+) -> (Vec<WarmLspSymbol>, Vec<String>) {
+    if auto_lsp_disabled() || budget.is_zero() {
+        return (Vec::new(), Vec::new());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(canon_root) = resolve_root(root) else {
+        return (Vec::new(), Vec::new());
+    };
+    let clients = pool.warm_clients_for_root(&canon_root).await;
+    if clients.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // LSP workspace/symbol works best on a concise identifier/stem rather than a long natural sentence.
+    let lsp_query = select_warm_lsp_query(trimmed);
+    if lsp_query.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let deadline = Instant::now() + budget;
+    let mut symbols = Vec::new();
+    let mut servers_used = Vec::new();
+
+    for (server_name, client) in clients {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem < Duration::from_millis(15) {
+            break;
+        }
+        if !client
+            .supports("workspaceSymbolProvider", "workspace/symbol")
+            .await
+        {
+            continue;
+        }
+        let req = client.request("workspace/symbol", json!({ "query": lsp_query }), rem);
+        if let Ok(Ok(Value::Array(items))) = tokio::time::timeout(rem, req).await {
+            servers_used.push(server_name.clone());
+            for item in items.into_iter().take(40) {
+                let simp = simplify_location_item(&canon_root, item);
+                let Some(path) = simp.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if path.is_empty()
+                    || path.starts_with("..")
+                    || path.starts_with('/')
+                    || path.starts_with("file:")
+                {
+                    continue;
+                }
+                let Some(name) = simp.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let start_line = simp
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as u32;
+                let end_line = simp
+                    .get("end_line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::from(start_line))
+                    .max(u64::from(start_line)) as u32;
+                symbols.push(WarmLspSymbol {
+                    rel_path: path.replace('\\', "/"),
+                    name: name.to_owned(),
+                    container: simp
+                        .get("container")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    kind: simp.get("kind").and_then(Value::as_u64),
+                    start_line,
+                    end_line,
+                    server: server_name.clone(),
+                });
+            }
+        }
+    }
+
+    (symbols, servers_used)
+}
+
+fn select_warm_lsp_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains(char::is_whitespace) {
+        let cut = trimmed.floor_char_boundary(64.min(trimmed.len()));
+        return trimmed[..cut].to_owned();
+    }
+    let filler = [
+        "where", "how", "what", "when", "which", "does", "find", "search", "locate", "show",
+        "logic", "code", "file", "function", "method", "struct", "class", "the", "and", "for",
+        "with", "from", "into",
+    ];
+    let mut best: Option<&str> = None;
+    for word in trimmed.split_whitespace() {
+        let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if clean.len() < 3 || !clean.is_ascii() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if filler.contains(&lower.as_str()) {
+            continue;
+        }
+        let is_better = match best {
+            None => true,
+            Some(prev) => {
+                let cur_ident = clean.contains('_')
+                    || (clean.bytes().any(|b| b.is_ascii_uppercase())
+                        && clean.bytes().any(|b| b.is_ascii_lowercase()));
+                let prev_ident = prev.contains('_')
+                    || (prev.bytes().any(|b| b.is_ascii_uppercase())
+                        && prev.bytes().any(|b| b.is_ascii_lowercase()));
+                (cur_ident && !prev_ident) || (cur_ident == prev_ident && clean.len() > prev.len())
+            }
+        };
+        if is_better {
+            best = Some(clean);
+        }
+    }
+    best.unwrap_or("")
+        .chars()
+        .take(64)
+        .collect()
 }
 
 fn auto_lsp_disabled() -> bool {

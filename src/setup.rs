@@ -1389,7 +1389,7 @@ fn build_antigravity_plugin_manifest() -> Value {
         "name": PLUGIN_DIR_NAME,
         "displayName": "OMP Code Intelligence",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Self-sufficient native Oh My Pi MCP suite (14 tools): zero-embedding incremental repo_index (map/symbols/rank/references), smart_read with ReadLedger dedup & hashline tags (selectors/JSON/SQLite/archives/PDF/.ipynb), tree-sitter folded reading & block expansion, full-repo AST search/refactor, multi-mode batch_edit with auto-generated guard, persistent LSP, embedded Bash 5.3 shell with auto-minimizer & safety guard, persistent Python/JS Code-Mode eval, SQLite FTS5 memory with blake3 staleness tracking, SessionStart snapshot hook, DAP debugging, and Git conflict resolver.",
+        "description": "Self-sufficient native Oh My Pi MCP suite (14 tools): zero-embedding incremental repo_index (RRF search/AST-chunk BM25F+CJK/PageRank map/symbols/rank/references), smart_read with ReadLedger dedup & hashline tags (selectors/JSON/SQLite/archives/PDF/.ipynb), tree-sitter folded reading & block expansion, full-repo AST search/refactor, multi-mode batch_edit with auto-generated guard, persistent LSP, embedded Bash 5.3 shell with auto-minimizer & safety guard, persistent Python/JS Code-Mode eval, SQLite FTS5 memory with blake3 staleness tracking, SessionStart snapshot hook, DAP debugging, and Git conflict resolver.",
         "repository": "https://github.com/y26s4824k264/omp-toolkit",
         "suggestedPrompts": [
             "Use code_summary and code_outline to inspect the architecture of this module without dumping full files",
@@ -1405,7 +1405,7 @@ fn antigravity_rules_markdown() -> &'static str {
 Default to `omp` MCP tools for all in-repo code reading, search, editing, and shell work (`root` = absolute project/worktree path, `file` = project-relative path; all 14 tools enforce `<=8.5 KB` inline spill budgeting). Reserve native `read_file` strictly for images/multimodal files or out-of-root `spill_path` logs, and native `run_command` for long-running/background processes:
 
 ## Tool Routing
-- **Locate symbols, references & unfamiliar modules FIRST (`repo_index`)**: prefer `repo_index(action="symbols" | "rank" | "references" | "map")` **before** running broad `rg`/shell scans (external SQLite+FTS5 cache with `stat`+`blake3` fast-skip).
+- **Locate code, symbols & unfamiliar modules FIRST (`repo_index`)**: prefer `repo_index(action="search" | "map" | "symbols" | "rank" | "references")` **before** running broad `rg`/shell scans (external AST-chunk BM25F + CJK + PageRank SQLite cache with `stat`+`blake3` fast-skip & warm-LSP fusion).
 - **Zero-repeat & multi-source reading (`smart_read`, `code_summary`, `code_outline`)**:
   - Use `code_summary` (`unfold_until_lines: 120` or `block_line`) and `code_outline` for large source files (`>300` lines).
   - Use `smart_read` (including in read-only subagents and known line ranges around diffs) for multi-range/tail selectors (`1-40,120-160,-20`), `[path#TAG]` hashline anchors, in-process JSON/JSONL `jaq` queries (`json_query`), read-only SQLite schemas/`SELECT`, `.zip`/`.tar`/`.tar.gz` members, PDF-to-Markdown, and `.ipynb` cells.
@@ -1440,8 +1440,8 @@ fn antigravity_skill_markdown() -> &'static str {
     r#"---
 name: omp-code-intelligence
 description: >-
-  Use the local `omp` MCP server (self-sufficient Oh My Pi v2.1 extraction, 14 tools) for zero-embedding
-  incremental repo indexing (`repo_index`: map, symbols, lexical IDF rank, references), anti-repeat-read
+  Use the local `omp` MCP server (self-sufficient Oh My Pi v2.2 extraction, 14 tools) for zero-embedding
+  incremental repo indexing (`repo_index`: RRF search, PageRank map, symbols, AST-chunk BM25F rank, references), anti-repeat-read
   multi-source reading (`smart_read`, `code_summary`, `code_outline` with ReadLedger dedup/diff & hashline
   tags), full-repository AST search/refactor (`ast_grep`, `ast_edit`), multi-mode atomic editing with
   auto-generated guard (`batch_edit`), persistent LSP (`lsp`), embedded Bash 5.3 (`shell`), persistent
@@ -1456,9 +1456,10 @@ Default to the self-sufficient `omp` MCP server (all 14 tools enforce `<=8.5 KB`
 ## When to reach for each tool
 
 1. **Large or unfamiliar repos — start with `repo_index` (zero embedding, ms incremental sync)**
-   - `repo_index(action="map")` for a centrality-ranked architectural skeleton (use `focus_files`/`focus_query` to zoom in).
-   - `repo_index(action="symbols", query=...)` for instant cross-repo symbol definitions (exact/prefix/camelCase/FTS5).
-   - `repo_index(action="rank", query=...)` for OMP `jfind`-style lexical IDF file & passage window ranking.
+   - `repo_index(action="search", query=...)` for one-stop multi-way RRF search fusing AST-chunk BM25F (with CJK bigrams), cross-repo symbols, and zero-wait warm LSP hits.
+   - `repo_index(action="map")` for a Personalized PageRank architectural skeleton (use `focus_files`/`focus_query` to zoom in).
+   - `repo_index(action="symbols", query=...)` for instant cross-repo symbol definitions (exact/prefix/camelCase/CJK/FTS5).
+   - `repo_index(action="rank", query=...)` for AST-chunk BM25F file & passage window ranking.
    - `repo_index(action="references", query=...)` for fast static cross-file usages without waiting for LSP.
 2. **Zero-repeat & multi-source reading (`smart_read`, `code_summary`, `code_outline`)**
    - Call `code_outline` or `code_summary` (`unfold_until_lines: 120` or `block_line`) for large source files (`>300` lines).

@@ -83,7 +83,7 @@ impl OmpMcpServer {
 #[tool_router]
 impl OmpMcpServer {
     #[tool(
-        description = "Zero-embedding incremental Tree-sitter repo index (SQLite+FTS5, stat+blake3 fast-skip). Actions: `map`, `symbols`, `rank` (lexical IDF + passages), `references`, `refresh`, `status`, `clear`.",
+        description = "Zero-embedding incremental Tree-sitter repo index (AST-chunk BM25F + CJK + PageRank). Actions: `search` (RRF fused), `map`, `symbols`, `rank`, `references`, `refresh`, `status`, `clear`.",
         annotations(read_only_hint = true)
     )]
     async fn repo_index(&self, Parameters(input): Parameters<RepoIndexInput>) -> CallToolResult {
@@ -91,10 +91,7 @@ impl OmpMcpServer {
             .max_bytes
             .unwrap_or(DEFAULT_INLINE_MAX_BYTES)
             .clamp(1_000, DEFAULT_INLINE_MAX_BYTES);
-        let res = tokio::task::spawn_blocking(move || repo_index::execute(input))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|inner| inner);
+        let res = repo_index::execute_async(input, Some(&self.lsp_pool)).await;
         json_result_budgeted("repo_index", budget, res)
     }
 

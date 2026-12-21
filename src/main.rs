@@ -141,9 +141,9 @@ enum Command {
         #[arg(long)]
         verify_timeout: Option<u64>,
     },
-    /// Zero-embedding incremental Tree-sitter repository index (`map`, `symbols`, `rank`, `references`, `refresh`, `status`, `clear`).
+    /// Zero-embedding incremental Tree-sitter repository index (`search`, `map`, `symbols`, `rank`, `references`, `refresh`, `status`, `clear`).
     Index {
-        /// Action: `map`, `symbols`, `rank`, `references`, `refresh`, `status`, or `clear`.
+        /// Action: `search`, `map`, `symbols`, `rank`, `references`, `refresh`, `status`, or `clear`.
         action: String,
         #[arg(long)]
         path: Option<PathBuf>,
@@ -387,8 +387,26 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let handle = std::thread::Builder::new()
+        .name("omp-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()
+                .context("initialize tokio runtime")?;
+            rt.block_on(async_main())
+        })
+        .context("spawn 16 MiB main thread")?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.command, Command::SessionStart) {
         let resp = session_start::run_hook(cli.root).await;

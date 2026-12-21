@@ -1,11 +1,12 @@
 //! Zero-embedding incremental Tree-sitter repository index (`repo_index`).
 //!
 //! Eliminates cold-start embedding indexing pain on large/multi-branch repositories
-//! by maintaining an incremental SQLite + FTS5 symbol & import cache keyed on
+//! by maintaining an incremental SQLite + FTS5 AST-chunk, symbol & import cache keyed on
 //! `(mtime, size, blake3)` outside the workspace:
-//! - `map`: architectural Repo Map ranked by inbound symbol centrality & focus
-//! - `symbols`: sub-millisecond cross-repo symbol lookup (exact/prefix/camelCase/FTS5)
-//! - `rank`: OMP `jfind`-style zero-embedding lexical IDF file & passage window search
+//! - `search`: unified multi-way RRF fusion (AST-chunk BM25F + symbols + zero-wait warm LSP)
+//! - `map`: architectural Repo Map ranked by directed Def->Ref Personalized PageRank
+//! - `symbols`: sub-millisecond cross-repo symbol lookup (exact/prefix/camelCase/CJK/FTS5)
+//! - `rank`: AST-chunk BM25F file & passage window ranking (with CJK bigram support)
 //! - `references`: fast static cross-file symbol usages without waiting for LSP
 //! - `refresh` / `status` / `clear`: cache inspection and maintenance
 
@@ -16,6 +17,8 @@ pub mod rank;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Result, bail};
@@ -23,21 +26,24 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::path_guard::{display_relative, resolve_in_root, resolve_root};
+use crate::{
+    lsp::{WarmLspSymbol, pool::LspPool},
+    path_guard::{display_relative, resolve_in_root, resolve_root},
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RepoIndexInput {
     /// Absolute project root.
     pub root: PathBuf,
-    /// `map`, `symbols`, `rank`, `references`, `refresh`, `status`, or `clear`.
+    /// `search`, `map`, `symbols`, `rank`, `references`, `refresh`, `status`, or `clear`.
     pub action: String,
     /// Subdirectory/file prefix inside `root`.
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Query for `symbols`/`rank`, or symbol name for `references`.
+    /// Query for `search`/`symbols`/`rank`, or symbol for `references`.
     #[serde(default)]
     pub query: Option<String>,
-    /// Explicit keywords for `rank`.
+    /// Explicit keywords for `search`/`rank`.
     #[serde(default)]
     pub keywords: Option<Vec<String>>,
     /// Symbol kind filter (`function`, `struct`, `class`, `method`, etc.).
@@ -46,7 +52,7 @@ pub struct RepoIndexInput {
     /// Language filters (e.g. `["rust", "ts", "go", "vue"]`).
     #[serde(default)]
     pub languages: Option<Vec<String>>,
-    /// Exported/public symbols only (`symbols`).
+    /// Exported/public symbols only (`search`/`symbols`).
     #[serde(default)]
     pub exported_only: Option<bool>,
     /// Relative paths to boost in `map`.
@@ -58,7 +64,7 @@ pub struct RepoIndexInput {
     /// Incremental sync before query (default: true).
     #[serde(default)]
     pub refresh: Option<bool>,
-    /// Max hits (`symbols`:20, `rank`:6, `references`:25, `map`:80).
+    /// Max hits (`search`:10, `symbols`:20, `rank`:6, `map`:80).
     #[serde(default)]
     pub limit: Option<usize>,
     /// Inline byte budget (1000..=8200).
@@ -66,8 +72,44 @@ pub struct RepoIndexInput {
     pub max_bytes: Option<usize>,
 }
 
+/// Execute a `repo_index` action asynchronously, opportunistically fusing zero-wait warm LSP
+/// `workspace/symbol` results (`<= 250ms`, never starting cold servers) for `action = "search"`.
+pub async fn execute_async(input: RepoIndexInput, lsp_pool: Option<&Arc<LspPool>>) -> Result<Value> {
+    let is_search = input.action.trim().eq_ignore_ascii_case("search");
+    if is_search
+        && let Some(pool) = lsp_pool
+        && let Some(q) = input
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let (warm_syms, warm_servers) = crate::lsp::query_warm_workspace_symbols(
+            pool,
+            &input.root,
+            q,
+            Duration::from_millis(250),
+        )
+        .await;
+        return tokio::task::spawn_blocking(move || {
+            execute_with_warm_lsp(input, &warm_syms, &warm_servers)
+        })
+        .await?;
+    }
+    tokio::task::spawn_blocking(move || execute(input)).await?
+}
+
 /// Execute a `repo_index` action synchronously (call via `spawn_blocking` from async MCP handlers).
 pub fn execute(input: RepoIndexInput) -> Result<Value> {
+    execute_with_warm_lsp(input, &[], &[])
+}
+
+/// Execute a `repo_index` action synchronously with pre-collected zero-wait warm LSP symbols.
+pub fn execute_with_warm_lsp(
+    input: RepoIndexInput,
+    warm_lsp: &[WarmLspSymbol],
+    warm_lsp_servers: &[String],
+) -> Result<Value> {
     let root = resolve_root(&input.root)?;
     let action = input.action.trim().to_ascii_lowercase();
 
@@ -123,6 +165,7 @@ pub fn execute(input: RepoIndexInput) -> Result<Value> {
                 "hash_skipped": stats.hash_skipped,
                 "removed_files": stats.removed_files,
                 "total_symbols": stats.total_symbols,
+                "total_chunks": stats.total_chunks,
                 "elapsed_ms": stats.elapsed_ms,
             }))
         }
@@ -130,6 +173,8 @@ pub fn execute(input: RepoIndexInput) -> Result<Value> {
             let total_files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
             let total_symbols: i64 =
                 conn.query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get(0))?;
+            let total_chunks: i64 =
+                conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
             let last_sync_ms: Option<String> = conn
                 .query_row(
                     "SELECT value FROM meta WHERE key = 'last_sync_ms'",
@@ -151,9 +196,32 @@ pub fn execute(input: RepoIndexInput) -> Result<Value> {
                 "cache_path": db_path,
                 "total_files": total_files,
                 "total_symbols": total_symbols,
+                "total_chunks": total_chunks,
                 "last_sync_ms": last_sync_ms,
                 "languages": languages,
             }))
+        }
+        "search" => {
+            let limit = input.limit.unwrap_or(10).clamp(1, 40);
+            let max_bytes = input.max_bytes.unwrap_or(7_500).clamp(1_000, 8_200);
+            let mut res = rank::search_hybrid(
+                &conn,
+                &root,
+                input.query.as_deref(),
+                input.keywords.as_deref(),
+                input.kind.as_deref(),
+                input.exported_only.unwrap_or(false),
+                scope_prefix.as_deref(),
+                input.languages.as_deref(),
+                warm_lsp,
+                warm_lsp_servers,
+                limit,
+                max_bytes,
+            )?;
+            if let Some(stats) = sync_stats {
+                res["sync_ms"] = json!(stats.elapsed_ms);
+            }
+            Ok(res)
         }
         "map" => {
             let max_files = input.limit.unwrap_or(80).clamp(5, 300);
@@ -232,7 +300,7 @@ pub fn execute(input: RepoIndexInput) -> Result<Value> {
             Ok(res)
         }
         other => bail!(
-            "unsupported repo_index action '{other}'; expected one of: map, symbols, rank, references, refresh, status, clear"
+            "unsupported repo_index action '{other}'; expected one of: search, map, symbols, rank, references, refresh, status, clear"
         ),
     }
 }
@@ -485,6 +553,247 @@ mod tests {
         );
         let parsed: Value = serde_json::from_str(&budgeted)?;
         assert!(parsed["hits"].is_array(), "expected direct hits array: {parsed}");
+
+        unsafe {
+            std::env::remove_var("OMP_INDEX_DIR");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repo_index_cjk_bigrams_search_and_rank_hit_exact_ast_chunk() -> Result<()> {
+        let _guard = INDEX_ENV_LOCK.lock().unwrap();
+        let cache_dir = tempfile::tempdir()?;
+        let repo = tempfile::tempdir()?;
+        let root = repo.path().canonicalize()?;
+        unsafe {
+            std::env::set_var("OMP_INDEX_DIR", cache_dir.path());
+        }
+
+        fs::create_dir_all(root.join("internal/approval"))?;
+        fs::create_dir_all(root.join("internal/misc"))?;
+        fs::write(
+            root.join("internal/approval/workflow.go"),
+            "package approval\n\n\
+             // 校验构件审批状态流转是否合法\n\
+             func ValidateComponentApproval(fromStatus, toStatus string) error {\n\
+             \tif fromStatus == toStatus {\n\
+             \t\treturn nil\n\
+             \t}\n\
+             \t// 仅允许草稿到待审批流转\n\
+             \treturn nil\n\
+             }\n\n\
+             // 清理历史日志\n\
+             func PurgeAuditLogs() {}\n",
+        )?;
+        fs::write(
+            root.join("internal/misc/noise.go"),
+            "package misc\n\n// 用户登录会话刷新逻辑\nfunc RefreshUserSession(uid string) string {\n\treturn uid\n}\n",
+        )?;
+
+        let searched = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "search".into(),
+            path: None,
+            query: Some("构件审批状态".into()),
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: None,
+            focus_files: None,
+            focus_query: None,
+            refresh: Some(true),
+            limit: Some(5),
+            max_bytes: None,
+        })?;
+        assert_eq!(
+            searched["hits"][0]["file"],
+            "internal/approval/workflow.go",
+            "expected workflow.go #1: {searched}"
+        );
+        assert_eq!(
+            searched["hits"][0]["symbol"],
+            "ValidateComponentApproval",
+            "expected exact AST function #1: {searched}"
+        );
+        assert_eq!(searched["hits"][0]["start_line"], 4);
+
+        let ranked = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "rank".into(),
+            path: None,
+            query: Some("构件审批状态流转".into()),
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: None,
+            focus_files: None,
+            focus_query: None,
+            refresh: Some(false),
+            limit: Some(5),
+            max_bytes: None,
+        })?;
+        assert_eq!(
+            ranked["hits"][0]["file"],
+            "internal/approval/workflow.go",
+            "expected workflow.go #1 in rank: {ranked}"
+        );
+
+        unsafe {
+            std::env::remove_var("OMP_INDEX_DIR");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repo_index_pagerank_map_focus_query_beats_noisy_vendor_crates() -> Result<()> {
+        let _guard = INDEX_ENV_LOCK.lock().unwrap();
+        let cache_dir = tempfile::tempdir()?;
+        let repo = tempfile::tempdir()?;
+        let root = repo.path().canonicalize()?;
+        unsafe {
+            std::env::set_var("OMP_INDEX_DIR", cache_dir.path());
+        }
+
+        fs::create_dir_all(root.join("src"))?;
+        fs::create_dir_all(root.join("crates/big_vendor/src"))?;
+
+        fs::write(
+            root.join("src/index_engine.rs"),
+            "pub struct IndexEngine;\nimpl IndexEngine {\n    pub fn run_bm25_query(&self) -> usize { 42 }\n}\n",
+        )?;
+        fs::write(
+            root.join("src/caller.rs"),
+            "use crate::index_engine::IndexEngine;\npub fn serve_search(e: &IndexEngine) -> usize {\n    e.run_bm25_query()\n}\n",
+        )?;
+
+        // Create noisy multi-symbol subcrate files that previously dominated flat centrality.
+        for i in 0..5 {
+            let mut body = String::new();
+            for j in 0..20 {
+                body.push_str(&format!(
+                    "pub fn vendor_helper_{i}_{j}(x: usize) -> usize {{ x + {j} }}\n"
+                ));
+            }
+            fs::write(root.join(format!("crates/big_vendor/src/mod_{i}.rs")), body)?;
+        }
+
+        let map = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "map".into(),
+            path: None,
+            query: None,
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: None,
+            focus_files: None,
+            focus_query: Some("index_engine run_bm25_query".into()),
+            refresh: Some(true),
+            limit: Some(10),
+            max_bytes: Some(1_200),
+        })?;
+        let text = map["map"].as_str().unwrap();
+        let src_pos = text
+            .find("src/")
+            .expect("focused src/ directory must appear in repo_map");
+        if let Some(vendor_pos) = text.find("crates/big_vendor/src/") {
+            assert!(
+                src_pos < vendor_pos,
+                "src/ should appear before crates/big_vendor/src/ in focused map:\n{text}"
+            );
+        }
+        assert!(text.contains("index_engine.rs"), "missing index_engine.rs:\n{text}");
+        assert!(text.contains("caller.rs"), "missing caller.rs neighbor:\n{text}");
+
+        unsafe {
+            std::env::remove_var("OMP_INDEX_DIR");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repo_index_uncapped_references_and_rrf_warm_lsp_fusion() -> Result<()> {
+        let _guard = INDEX_ENV_LOCK.lock().unwrap();
+        let cache_dir = tempfile::tempdir()?;
+        let repo = tempfile::tempdir()?;
+        let root = repo.path().canonicalize()?;
+        unsafe {
+            std::env::set_var("OMP_INDEX_DIR", cache_dir.path());
+        }
+
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(
+            root.join("src/target.rs"),
+            "/// Core ledger structure for deduplication.\npub struct TargetStruct {\n    pub count: usize,\n}\n",
+        )?;
+
+        // File with >700 unique identifiers before a trailing reference to `TargetStruct`
+        // (would have been truncated by the old 500-token cap).
+        let mut big = String::from("use crate::target::TargetStruct;\n\npub fn many_tokens() -> usize {\n    let mut acc = 0;\n");
+        for i in 0..720 {
+            big.push_str(&format!("    let unique_ident_token_{i:04} = {i};\n    acc += unique_ident_token_{i:04};\n"));
+        }
+        big.push_str("    let _holder = TargetStruct { count: acc };\n    acc\n}\n");
+        fs::write(root.join("src/large_user.rs"), big)?;
+
+        let refs = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "references".into(),
+            path: None,
+            query: Some("TargetStruct".into()),
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: None,
+            focus_files: None,
+            focus_query: None,
+            refresh: Some(true),
+            limit: Some(20),
+            max_bytes: None,
+        })?;
+        assert!(
+            refs["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["file"] == "src/large_user.rs" && r["enclosing_symbol"] == "many_tokens"),
+            "expected trailing reference in large_user.rs: {refs}"
+        );
+
+        let warm_lsp = vec![WarmLspSymbol {
+            rel_path: "src/target.rs".into(),
+            name: "TargetStruct".into(),
+            container: None,
+            kind: Some(23),
+            start_line: 2,
+            end_line: 4,
+            server: "rust-analyzer".into(),
+        }];
+        let fused = execute_with_warm_lsp(
+            RepoIndexInput {
+                root: root.clone(),
+                action: "search".into(),
+                path: None,
+                query: Some("TargetStruct".into()),
+                keywords: None,
+                kind: None,
+                languages: None,
+                exported_only: None,
+                focus_files: None,
+                focus_query: None,
+                refresh: Some(false),
+                limit: Some(5),
+                max_bytes: None,
+            },
+            &warm_lsp,
+            &["rust-analyzer".to_owned()],
+        )?;
+        assert_eq!(fused["hits"][0]["file"], "src/target.rs");
+        let sources = fused["hits"][0]["sources"].as_array().unwrap();
+        assert!(sources.iter().any(|s| s == "chunk_bm25"), "{fused}");
+        assert!(sources.iter().any(|s| s == "symbol"), "{fused}");
+        assert!(sources.iter().any(|s| s == "warm_lsp"), "{fused}");
 
         unsafe {
             std::env::remove_var("OMP_INDEX_DIR");

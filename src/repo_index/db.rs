@@ -4,7 +4,7 @@
 //! (or `OMP_INDEX_DIR` when overridden) so repositories are never dirtied.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 #[derive(Debug, Clone)]
 pub struct StoredFileMeta {
@@ -36,6 +36,20 @@ pub struct ExtractedSymbol {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExtractedChunk {
+    pub symbol_name: Option<String>,
+    pub parent_name: Option<String>,
+    pub kind: String,
+    pub signature: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub exported: bool,
+    pub preview: String,
+    pub doc_sig_raw: String,
+    pub body_raw: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExtractedFile {
     pub rel_path: String,
     pub lang: String,
@@ -47,6 +61,7 @@ pub struct ExtractedFile {
     pub imports: Vec<String>,
     pub tokens: Vec<String>,
     pub symbols: Vec<ExtractedSymbol>,
+    pub chunks: Vec<ExtractedChunk>,
 }
 
 /// Resolve the cache directory for `repo_index` SQLite files.
@@ -128,7 +143,9 @@ fn ensure_schema(conn: &Connection, canonical_root: &Path) -> Result<()> {
         .ok();
     if existing_ver.as_deref() != Some(SCHEMA_VERSION) {
         conn.execute_batch(
-            "DROP TABLE IF EXISTS symbols_search;
+            "DROP TABLE IF EXISTS chunks_search;
+             DROP TABLE IF EXISTS chunks;
+             DROP TABLE IF EXISTS symbols_search;
              DROP TABLE IF EXISTS symbols;
              DROP TABLE IF EXISTS files;
              DROP TABLE IF EXISTS meta;
@@ -163,10 +180,24 @@ fn ensure_schema(conn: &Connection, canonical_root: &Path) -> Result<()> {
                  exported INTEGER NOT NULL
              );
 
+             CREATE TABLE chunks (
+                 id INTEGER PRIMARY KEY,
+                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                 symbol_name TEXT,
+                 parent_name TEXT,
+                 kind TEXT NOT NULL,
+                 signature TEXT NOT NULL,
+                 start_line INTEGER NOT NULL,
+                 end_line INTEGER NOT NULL,
+                 exported INTEGER NOT NULL,
+                 preview TEXT NOT NULL
+             );
+
              CREATE INDEX idx_files_lang ON files(lang);
              CREATE INDEX idx_symbols_file ON symbols(file_id);
              CREATE INDEX idx_symbols_name ON symbols(name);
              CREATE INDEX idx_symbols_kind ON symbols(kind);
+             CREATE INDEX idx_chunks_file ON chunks(file_id);
 
              CREATE VIRTUAL TABLE symbols_search USING fts5(
                  symbol_id UNINDEXED,
@@ -176,6 +207,16 @@ fn ensure_schema(conn: &Connection, canonical_root: &Path) -> Result<()> {
                  split_tokens,
                  signature,
                  kind,
+                 tokenize = 'unicode61 remove_diacritics 2'
+             );
+
+             CREATE VIRTUAL TABLE chunks_search USING fts5(
+                 chunk_id UNINDEXED,
+                 file_id UNINDEXED,
+                 rel_path,
+                 symbol_terms,
+                 doc_sig_terms,
+                 body_terms,
                  tokenize = 'unicode61 remove_diacritics 2'
              );",
         )?;
@@ -227,9 +268,11 @@ pub fn apply_sync_changes(
 
     if !removed_ids.is_empty() {
         let mut del_fts = tx.prepare("DELETE FROM symbols_search WHERE file_id = ?1")?;
+        let mut del_chunk_fts = tx.prepare("DELETE FROM chunks_search WHERE file_id = ?1")?;
         let mut del_file = tx.prepare("DELETE FROM files WHERE id = ?1")?;
         for &id in removed_ids {
             del_fts.execute(params![id])?;
+            del_chunk_fts.execute(params![id])?;
             del_file.execute(params![id])?;
         }
     }
@@ -246,7 +289,9 @@ pub fn apply_sync_changes(
     if !upserts.is_empty() {
         let mut find_id = tx.prepare("SELECT id FROM files WHERE rel_path = ?1")?;
         let mut del_old_fts = tx.prepare("DELETE FROM symbols_search WHERE file_id = ?1")?;
+        let mut del_old_chunk_fts = tx.prepare("DELETE FROM chunks_search WHERE file_id = ?1")?;
         let mut del_old_syms = tx.prepare("DELETE FROM symbols WHERE file_id = ?1")?;
+        let mut del_old_chunks = tx.prepare("DELETE FROM chunks WHERE file_id = ?1")?;
         let mut ins_file = tx.prepare(
             "INSERT INTO files (rel_path, lang, mtime_sec, mtime_nsec, byte_len, blake3, line_count, imports_json, token_set)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -265,6 +310,14 @@ pub fn apply_sync_changes(
             "INSERT INTO symbols_search (symbol_id, file_id, rel_path, name, split_tokens, signature, kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
+        let mut ins_chunk = tx.prepare(
+            "INSERT INTO chunks (file_id, symbol_name, parent_name, kind, signature, start_line, end_line, exported, preview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut ins_chunk_fts = tx.prepare(
+            "INSERT INTO chunks_search (chunk_id, file_id, rel_path, symbol_terms, doc_sig_terms, body_terms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
 
         for file in upserts {
             let imports_json = serde_json::to_string(&file.imports).unwrap_or_else(|_| "[]".into());
@@ -275,7 +328,9 @@ pub fn apply_sync_changes(
                 .ok();
             let file_id = if let Some(id) = existing_id {
                 del_old_fts.execute(params![id])?;
+                del_old_chunk_fts.execute(params![id])?;
                 del_old_syms.execute(params![id])?;
+                del_old_chunks.execute(params![id])?;
                 upd_file.execute(params![
                     &file.lang,
                     file.mtime_sec,
@@ -330,6 +385,37 @@ pub fn apply_sync_changes(
                     &sym.kind,
                 ])?;
             }
+
+            let rel_path_fts = build_fts_enriched_text(&file.rel_path, 512, 64);
+            for chunk in &file.chunks {
+                ins_chunk.execute(params![
+                    file_id,
+                    chunk.symbol_name.as_deref(),
+                    chunk.parent_name.as_deref(),
+                    &chunk.kind,
+                    &chunk.signature,
+                    chunk.start_line as i64,
+                    chunk.end_line as i64,
+                    i64::from(chunk.exported),
+                    &chunk.preview,
+                ])?;
+                let chunk_id = tx.last_insert_rowid();
+                let symbol_terms = build_chunk_symbol_terms(
+                    chunk.symbol_name.as_deref(),
+                    chunk.parent_name.as_deref(),
+                    &chunk.kind,
+                );
+                let doc_sig_terms = build_fts_enriched_text(&chunk.doc_sig_raw, 2_048, 128);
+                let body_terms = build_fts_enriched_text(&chunk.body_raw, 8_192, 256);
+                ins_chunk_fts.execute(params![
+                    chunk_id,
+                    file_id,
+                    &rel_path_fts,
+                    &symbol_terms,
+                    &doc_sig_terms,
+                    &body_terms,
+                ])?;
+            }
         }
     }
 
@@ -382,16 +468,148 @@ pub fn split_identifier_tokens(input: &str) -> Vec<String> {
 
 fn build_symbol_split_tokens(name: &str, parent: Option<&str>, rel_path: &str) -> String {
     let mut parts = split_identifier_tokens(name);
+    parts.extend(extract_cjk_bigrams(name, 24));
     if let Some(p) = parent {
         parts.extend(split_identifier_tokens(p));
+        parts.extend(extract_cjk_bigrams(p, 24));
     }
     parts.extend(split_identifier_tokens(rel_path));
+    parts.extend(extract_cjk_bigrams(rel_path, 24));
     parts.sort();
     parts.dedup();
     parts.join(" ")
 }
 
-fn is_cjk(ch: char) -> bool {
+fn build_chunk_symbol_terms(
+    symbol_name: Option<&str>,
+    parent_name: Option<&str>,
+    kind: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(name) = symbol_name {
+        parts.push(name.to_owned());
+        parts.extend(split_identifier_tokens(name));
+        parts.extend(extract_cjk_bigrams(name, 24));
+    }
+    if let Some(parent) = parent_name {
+        parts.push(parent.to_owned());
+        parts.extend(split_identifier_tokens(parent));
+        parts.extend(extract_cjk_bigrams(parent, 24));
+    }
+    if !kind.is_empty() {
+        parts.push(kind.to_owned());
+    }
+    let mut seen = HashSet::with_capacity(parts.len());
+    let mut deduped = Vec::with_capacity(parts.len());
+    for part in parts {
+        let key = part.to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            deduped.push(part);
+        }
+    }
+    deduped.join(" ")
+}
+
+/// Emit overlapping 2-character bigrams for contiguous CJK runs (and single-char fallback for
+/// isolated 1-char CJK tokens) so unspaced Chinese/Japanese/Korean text matches cleanly in FTS5.
+pub fn extract_cjk_bigrams(text: &str, max_bigrams: usize) -> Vec<String> {
+    if text.is_ascii() || max_bigrams == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    let flush = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        if run.is_empty() || out.len() >= max_bigrams {
+            run.clear();
+            return;
+        }
+        if run.len() == 1 {
+            out.push(run[0].to_string());
+        } else {
+            for win in run.windows(2) {
+                if out.len() >= max_bigrams {
+                    break;
+                }
+                let mut bg = String::with_capacity(6);
+                bg.push(win[0]);
+                bg.push(win[1]);
+                out.push(bg);
+            }
+        }
+        run.clear();
+    };
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            run.push(ch);
+        } else if !run.is_empty() {
+            flush(&mut run, &mut out);
+            if out.len() >= max_bigrams {
+                break;
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Enrich raw code/doc text for SQLite FTS5 `unicode61` indexing: preserves raw text term
+/// frequencies and length normalization while appending `camelCase`/`PascalCase` split sub-tokens
+/// and CJK 2-char overlapping bigrams.
+pub fn build_fts_enriched_text(raw: &str, max_raw_bytes: usize, max_bigrams: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clipped = if trimmed.len() <= max_raw_bytes {
+        trimmed
+    } else {
+        &trimmed[..trimmed.floor_char_boundary(max_raw_bytes)]
+    };
+
+    let mut extra: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // Extract camelCase / PascalCase sub-tokens only for words that actually have case transitions
+    // (snake_case is already tokenized by FTS5 unicode61 on `_`, though we also split compound tokens).
+    for word in clipped.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if word.len() < 4 || word.len() > 64 {
+            continue;
+        }
+        let has_lower = word.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = word.bytes().any(|b| b.is_ascii_uppercase());
+        if has_lower && has_upper {
+            for part in split_identifier_tokens(word) {
+                if part.len() >= 2 && seen.insert(part.clone()) {
+                    extra.push(part);
+                    if extra.len() >= 256 {
+                        break;
+                    }
+                }
+            }
+            if extra.len() >= 256 {
+                break;
+            }
+        }
+    }
+
+    for bg in extract_cjk_bigrams(clipped, max_bigrams) {
+        if seen.insert(bg.clone()) {
+            extra.push(bg);
+        }
+    }
+
+    if extra.is_empty() {
+        clipped.to_owned()
+    } else {
+        let mut out = String::with_capacity(clipped.len() + 1 + extra.len() * 8);
+        out.push_str(clipped);
+        out.push('\n');
+        out.push_str(&extra.join(" "));
+        out
+    }
+}
+
+pub fn is_cjk(ch: char) -> bool {
     matches!(
         ch as u32,
         0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
