@@ -535,7 +535,70 @@ impl LspClient {
         }
     }
 
+    /// Return cached (or pulled, if supported and uncached) diagnostics overlapping `line_0based`
+    /// so `textDocument/codeAction` only passes diagnostics relevant to the requested line (#23576).
+    pub async fn diagnostics_for_line(
+        &self,
+        abs_path: &Path,
+        uri: &str,
+        line_0based: u32,
+        wait_budget: Duration,
+    ) -> Vec<Value> {
+        let cached = {
+            let map = self.shared.diagnostics.lock().await;
+            map.get(uri).map(|e| e.items.clone())
+        };
+        if let Some(items) = cached {
+            return filter_diagnostics_for_line(&items, line_0based);
+        }
+        if self
+            .supports("diagnosticProvider", "textDocument/diagnostic")
+            .await
+            && let Ok(items) = self.diagnostics(abs_path, wait_budget).await
+        {
+            return filter_diagnostics_for_line(&items, line_0based);
+        }
+        Vec::new()
+    }
+
     pub async fn request(&self, method: &str, params: Value, req_timeout: Duration) -> Result<Value> {
+        if matches!(method, "initialize" | "shutdown") {
+            return self.request_once(method, params, req_timeout).await;
+        }
+        // Retry transient JSON-RPC -32801 (ContentModified) responses after recent file edits (#23702).
+        const BACKOFF_MS: [Option<u64>; 4] = [Some(50), Some(100), Some(200), None];
+        let deadline = Instant::now() + req_timeout;
+        for delay_ms in BACKOFF_MS {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::from_millis(1));
+            match self.request_once(method, params.clone(), remaining).await {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if let Some(ms) = delay_ms
+                        && is_content_modified_error(&err)
+                        && !self.is_dead() =>
+                {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(err);
+                    };
+                    if rem < Duration::from_millis(40) {
+                        return Err(err);
+                    }
+                    sleep(Duration::from_millis(ms).min(rem)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn request_once(
+        &self,
+        method: &str,
+        params: Value,
+        req_timeout: Duration,
+    ) -> Result<Value> {
         ensure!(!self.is_dead(), "{} is not running", self.server_name());
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -585,6 +648,28 @@ impl LspClient {
         let _ = child.start_kill();
         let _ = timeout(Duration::from_millis(400), child.wait()).await;
     }
+}
+
+fn is_content_modified_error(err: &anyhow::Error) -> bool {
+    err.to_string().contains("LSP error (-32801):")
+}
+
+fn filter_diagnostics_for_line(items: &[Value], line_0based: u32) -> Vec<Value> {
+    let target = u64::from(line_0based);
+    items
+        .iter()
+        .filter(|item| {
+            let Some(start) = item.pointer("/range/start/line").and_then(Value::as_u64) else {
+                return false;
+            };
+            let end = item
+                .pointer("/range/end/line")
+                .and_then(Value::as_u64)
+                .unwrap_or(start);
+            start <= target && target <= end
+        })
+        .cloned()
+        .collect()
 }
 
 async fn send_frame(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) -> Result<()> {

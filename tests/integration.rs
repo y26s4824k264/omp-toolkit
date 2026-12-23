@@ -1176,3 +1176,173 @@ while True:
     pool.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn lsp_retries_content_modified_and_filters_code_action_diagnostics() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = omp_toolkit::path_guard::canonicalize_clean(dir.path())?;
+    let sample_path = root.join("sample.mock");
+    fs::write(&sample_path, "fn alpha() {}\n// ok\n// ok\nfn beta() {}\n")?;
+
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def_attempts = 0
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "definitionProvider": True,
+                    "codeActionProvider": True
+                }
+            }
+        })
+    elif method == "textDocument/didOpen":
+        uri = params["textDocument"]["uri"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [
+                    {
+                        "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}},
+                        "severity": 1,
+                        "message": "err line 0"
+                    },
+                    {
+                        "range": {"start": {"line": 3, "character": 3}, "end": {"line": 3, "character": 7}},
+                        "severity": 1,
+                        "message": "err line 3"
+                    }
+                ]
+            }
+        })
+    elif method == "textDocument/definition":
+        def_attempts += 1
+        if def_attempts == 1:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32801, "message": "content modified"}
+            })
+        else:
+            uri = params["textDocument"]["uri"]
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "uri": uri,
+                    "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}}
+                }
+            })
+    elif method == "textDocument/codeAction":
+        ctx_diags = params.get("context", {}).get("diagnostics", [])
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": [{"title": "fix-alpha", "receivedDiagnostics": ctx_diags}]
+        })
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        break
+"#;
+    let script_path = root.join("mock_retry_lsp.py");
+    fs::write(&script_path, script)?;
+    fs::write(
+        root.join(".lsp.json"),
+        serde_json::to_string_pretty(&json!({
+            "servers": {
+                "mock-retry-lsp": {
+                    "command": python_executable(),
+                    "args": [script_path.to_string_lossy()],
+                    "fileTypes": [".mock"],
+                    "rootMarkers": [".lsp.json"]
+                }
+            }
+        }))?,
+    )?;
+
+    let pool = omp_toolkit::lsp::pool::LspPool::new();
+
+    // 1. Definition transparently retries JSON-RPC -32801 ContentModified (#23702).
+    let def_res = omp_toolkit::lsp::execute(
+        &pool,
+        omp_toolkit::lsp::LspInput {
+            root: root.clone(),
+            action: "definition".into(),
+            file: Some("sample.mock".into()),
+            files: None,
+            line: Some(1),
+            column: Some(4),
+            symbol: None,
+            query: None,
+            new_name: None,
+            apply: None,
+            timeout_sec: Some(10),
+        },
+    )
+    .await?;
+    assert_eq!(def_res["result"][0]["path"], "sample.mock", "{def_res}");
+
+    // Allow the push publishDiagnostics notification to settle, then request code_actions on line 1.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let ca_res = omp_toolkit::lsp::execute(
+        &pool,
+        omp_toolkit::lsp::LspInput {
+            root: root.clone(),
+            action: "code_actions".into(),
+            file: Some("sample.mock".into()),
+            files: None,
+            line: Some(1),
+            column: Some(4),
+            symbol: None,
+            query: None,
+            new_name: None,
+            apply: None,
+            timeout_sec: Some(10),
+        },
+    )
+    .await?;
+    let diags = ca_res["result"][0]["receivedDiagnostics"]
+        .as_array()
+        .context("receivedDiagnostics array")?;
+    assert_eq!(diags.len(), 1, "expected only line-0 diagnostic: {ca_res}");
+    assert_eq!(diags[0]["message"], "err line 0", "{ca_res}");
+
+    pool.shutdown_all().await;
+    Ok(())
+}

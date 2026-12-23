@@ -21,7 +21,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout_minutes || 40 }}
+    timeout-minutes: ${{ matrix.timeout_minutes || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +36,7 @@ jobs:
             arch: x64
             target: x86_64-apple-darwin
             ext: ""
-            timeout_minutes: 55
+            timeout_minutes: 90
           - runner: ubuntu-22.04
             platform: linux
             arch: x64
@@ -73,6 +73,8 @@ jobs:
           actual_target=$(rustc --version --verbose | awk '/^host: / { print $2 }' | tr -d '\r')
           echo "Host target: ${actual_target}"
           test "${actual_target}" = "${{ matrix.target }}"
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Run tests
         run: |

@@ -30,6 +30,8 @@ jobs:
       - name: Verify Rust toolchain
         run: rustup show
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Run workspace unit & integration tests
         run: |
           cargo test --locked -p omp-toolkit -p omp-diff -p omp-xfs -p omp-vfs -p omp-iso

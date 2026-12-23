@@ -301,13 +301,21 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                             input.column,
                             input.symbol.as_deref(),
                         )?;
+                        let line_diags = client
+                            .diagnostics_for_line(
+                                &abs,
+                                &doc.uri,
+                                l,
+                                timeout.min(Duration::from_millis(600)),
+                            )
+                            .await;
                         json!({
                             "textDocument": { "uri": doc.uri },
                             "range": {
                                 "start": { "line": l, "character": c },
                                 "end": { "line": l, "character": c },
                             },
-                            "context": { "diagnostics": [] },
+                            "context": { "diagnostics": line_diags },
                         })
                     }
                     _ => {

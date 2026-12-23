@@ -3732,15 +3732,13 @@ dependencies = [
 
 [[package]]
 name = "omp-ast"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "anyhow",
  "ast-grep-core",
- "async-trait",
  "futures",
  "omp-vfs",
  "omp-xfs",
- "parking_lot 0.12.5",
  "phf",
  "serde",
  "tokio",
@@ -3773,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "omp-builtins"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "anyhow",
  "ast-grep-config",
@@ -3867,14 +3865,14 @@ dependencies = [
 
 [[package]]
 name = "omp-diff"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "xutf",
 ]
 
 [[package]]
 name = "omp-edit"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "async-trait",
  "omp-ast",
@@ -3894,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "omp-iso"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "async-trait",
  "libc",
@@ -3907,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "omp-shell"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3945,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "omp-toolkit"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3990,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "omp-vcs"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "futures",
  "gix",
@@ -4008,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "omp-vfs"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "async-trait",
  "libc",
@@ -4022,7 +4020,7 @@ dependencies = [
 
 [[package]]
 name = "omp-xfs"
-version = "19.8.6"
+version = "19.8.10"
 dependencies = [
  "async-trait",
  "flume",
