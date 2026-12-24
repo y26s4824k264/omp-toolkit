@@ -583,10 +583,21 @@ pub fn search_symbols(
     max_bytes: usize,
 ) -> Result<Value> {
     let q = query.trim();
-    if q.is_empty() {
-        bail!("`query` is required for repo_index action='symbols'");
-    }
     let lang_set = normalize_lang_filter(languages);
+    if q.is_empty() {
+        if path_prefix.is_none() && kind.is_none() && !exported_only && lang_set.is_none() {
+            bail!("`query` (or a `path`/`kind`/`languages` filter) is required for repo_index action='symbols'");
+        }
+        return list_symbols_filtered(
+            conn,
+            kind,
+            exported_only,
+            path_prefix,
+            lang_set.as_ref(),
+            limit,
+            max_bytes,
+        );
+    }
     let ranked = search_symbols_ranked(
         conn,
         q,
@@ -623,6 +634,87 @@ pub fn search_symbols(
 
     Ok(json!({
         "query": q,
+        "total_matched": total_matched,
+        "count": items.len(),
+        "items": items,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_symbols_filtered(
+    conn: &Connection,
+    kind: Option<&str>,
+    exported_only: bool,
+    path_prefix: Option<&str>,
+    lang_set: Option<&HashSet<String>>,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<Value> {
+    let prefix_norm = path_prefix.map(normalize_rel);
+    let mut stmt = conn.prepare(
+        "SELECT f.rel_path, f.lang, s.name, s.parent_name, s.kind, s.signature,
+                s.start_line, s.end_line, s.exported
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+         ORDER BY s.exported DESC, f.rel_path ASC, s.start_line ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, u32>(6)?,
+            row.get::<_, u32>(7)?,
+            row.get::<_, i64>(8)? != 0,
+        ))
+    })?;
+
+    let budget = max_bytes.saturating_sub(256).max(512);
+    let mut used_bytes = 0usize;
+    let mut total_matched = 0usize;
+    let mut items = Vec::new();
+    for row in rows {
+        let (rel_path, lang, name, parent, sym_kind, sig, start, end, exported) = row?;
+        if !matches_filters(
+            &rel_path,
+            &lang,
+            &sym_kind,
+            exported,
+            kind,
+            exported_only,
+            prefix_norm.as_deref(),
+            lang_set,
+        ) {
+            continue;
+        }
+        total_matched += 1;
+        if items.len() >= limit {
+            continue;
+        }
+        let v = json!({
+            "file": rel_path,
+            "language": lang,
+            "name": name,
+            "parent": parent,
+            "kind": sym_kind,
+            "start_line": start,
+            "end_line": end,
+            "signature": clip_line(&sig, 140),
+            "exported": exported,
+        });
+        let entry_bytes = serde_json::to_string(&v).map(|s| s.len() + 1).unwrap_or(0);
+        if used_bytes + entry_bytes > budget && !items.is_empty() {
+            continue;
+        }
+        used_bytes += entry_bytes;
+        items.push(v);
+    }
+
+    Ok(json!({
+        "query": "",
         "total_matched": total_matched,
         "count": items.len(),
         "items": items,

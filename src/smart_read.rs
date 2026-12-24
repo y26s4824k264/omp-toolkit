@@ -9,10 +9,10 @@
 //! - Jupyter `.ipynb` clean cell projection via `omp_edit::notebook`
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt::Write as _,
     fs::{self, File},
-    io::{BufReader, Read as _},
+    io::{BufRead as _, BufReader, Read as _},
     path::{Path, PathBuf},
     sync::LazyLock,
     time::UNIX_EPOCH,
@@ -47,6 +47,7 @@ use crate::{
 };
 
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LARGE_STREAM_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ARCHIVE_CACHE_ENTRIES: usize = 8;
@@ -226,6 +227,24 @@ fn read_text_file(
     ledger: Option<&ReadLedger>,
     edit_store: Option<&EditStore>,
 ) -> Result<String> {
+    let file_len = fs::metadata(abs)
+        .with_context(|| format!("stat {}", abs.display()))?
+        .len();
+    if file_len > MAX_READ_BYTES {
+        let has_range = input
+            .selector
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || input.start_line.is_some()
+            || input.end_line.is_some();
+        if !has_range {
+            bail!(
+                "file '{display}' is {file_len} bytes (exceeds {MAX_READ_BYTES} byte full-read limit); pass `start_line`/`end_line` or `selector` (e.g. \"1-80\" or \"-50\") to stream a slice"
+            );
+        }
+        return read_large_text_ranged(abs, display, file_len, input);
+    }
+
     let raw = read_utf8_file(abs, MAX_READ_BYTES)?;
     let (_, without_bom) = strip_bom(&raw);
     let normalized = normalize_to_lf(without_bom);
@@ -314,6 +333,164 @@ fn read_text_file(
             .into_text());
     }
     Ok(rendered)
+}
+
+fn read_large_text_ranged(
+    abs: &Path,
+    display: &str,
+    file_len: u64,
+    input: &SmartReadInput,
+) -> Result<String> {
+    ensure!(
+        file_len <= MAX_LARGE_STREAM_BYTES,
+        "file '{display}' is {file_len} bytes, exceeding {MAX_LARGE_STREAM_BYTES} byte streaming limit"
+    );
+    let mut probe = File::open(abs).with_context(|| format!("open {}", abs.display()))?;
+    let mut head = [0u8; 4096];
+    let n = probe.read(&mut head)?;
+    ensure!(
+        !head[..n].contains(&0),
+        "expected UTF-8 text file (NUL byte found): {display}"
+    );
+    drop(probe);
+
+    let sel_raw = input.selector.as_deref().map(str::trim).unwrap_or("");
+    let is_raw = selector_is_raw(input.selector.as_deref());
+    let cleaned_sel = sel_raw.strip_suffix(":raw").unwrap_or(sel_raw).trim();
+    const MAX_STREAM_LINES: usize = 500;
+
+    // Tail-only selector (e.g. `-50`): stream through a bounded ring buffer.
+    if cleaned_sel.starts_with('-') && !cleaned_sel.contains(',') {
+        let count: usize = cleaned_sel[1..]
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid tail selector '{cleaned_sel}'"))?;
+        let keep = count.clamp(1, MAX_STREAM_LINES);
+        let file = File::open(abs).with_context(|| format!("open {}", abs.display()))?;
+        let mut reader = BufReader::new(file);
+        let mut ring: VecDeque<(usize, String)> = VecDeque::with_capacity(keep);
+        let mut buf = String::new();
+        let mut line_no = 0usize;
+        loop {
+            buf.clear();
+            let read = reader.read_line(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            line_no += 1;
+            let clean = buf.trim_end_matches(['\r', '\n']).to_owned();
+            if ring.len() == keep {
+                ring.pop_front();
+            }
+            ring.push_back((line_no, clean));
+        }
+        let mut out = if is_raw {
+            String::new()
+        } else {
+            format!(
+                "[{display}] (large file: {:.1} MiB, {line_no} lines, streamed tail -{keep})\n",
+                (file_len as f64) / (1024.0 * 1024.0)
+            )
+        };
+        for (lno, text) in ring {
+            if is_raw {
+                let _ = writeln!(out, "{text}");
+            } else {
+                let _ = writeln!(out, "{lno}:{text}");
+            }
+        }
+        return Ok(out);
+    }
+
+    // Forward ranges from `selector` or `start_line`/`end_line`: stop immediately past `max_end`.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if !cleaned_sel.is_empty() {
+        for part in cleaned_sel.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            ensure!(
+                !part.starts_with('-'),
+                "cannot combine tail selector '{part}' with forward ranges on >4 MiB file; request tail separately"
+            );
+            if let Some((a, b)) = part.split_once('-') {
+                let start: usize = a
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid range start in '{part}'"))?;
+                let end: usize = if b.trim().is_empty() {
+                    start.saturating_add(MAX_STREAM_LINES - 1)
+                } else {
+                    b.trim()
+                        .parse()
+                        .with_context(|| format!("invalid range end in '{part}'"))?
+                };
+                ensure!(start >= 1 && end >= start, "invalid line range '{part}'");
+                ranges.push((start, end));
+            } else {
+                let line: usize = part
+                    .parse()
+                    .with_context(|| format!("invalid line number '{part}'"))?;
+                ensure!(line >= 1, "line numbers are 1-based");
+                ranges.push((line, line));
+            }
+        }
+    } else {
+        let start = input.start_line.unwrap_or(1).max(1);
+        let end = input
+            .end_line
+            .unwrap_or_else(|| start.saturating_add(MAX_STREAM_LINES - 1))
+            .max(start);
+        ranges.push((start, end));
+    }
+
+    let max_end = ranges
+        .iter()
+        .map(|&(_, e)| e)
+        .max()
+        .unwrap_or(1);
+
+    let file = File::open(abs).with_context(|| format!("open {}", abs.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut buf = String::new();
+    let mut line_no = 0usize;
+    let mut emitted = 0usize;
+    let mut capped = false;
+    let mut body = String::new();
+    while line_no < max_end {
+        buf.clear();
+        let read = reader.read_line(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        line_no += 1;
+        if ranges.iter().any(|&(s, e)| line_no >= s && line_no <= e) {
+            if emitted >= MAX_STREAM_LINES {
+                capped = true;
+                break;
+            }
+            let clean = buf.trim_end_matches(['\r', '\n']);
+            if is_raw {
+                let _ = writeln!(body, "{clean}");
+            } else {
+                let _ = writeln!(body, "{line_no}:{clean}");
+            }
+            emitted += 1;
+        }
+    }
+
+    let mut out = if is_raw {
+        body
+    } else {
+        format!(
+            "[{display}] (large file: {:.1} MiB, streamed slice)\n{body}",
+            (file_len as f64) / (1024.0 * 1024.0)
+        )
+    };
+    if capped {
+        let _ = writeln!(
+            out,
+            "[stream capped at {MAX_STREAM_LINES} lines; request narrower ranges to read more]"
+        );
+    }
+    Ok(out)
 }
 
 fn read_notebook_file(
@@ -1501,6 +1678,47 @@ mod tests {
         let q_val: Value = serde_json::from_str(&q_out)?;
         assert_eq!(q_val["row_count"], 1);
         assert_eq!(q_val["rows"][0]["label"], "wal_ok");
+        Ok(())
+    }
+
+    #[test]
+    fn streams_ranged_and_tail_slices_from_large_files_over_4mib() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let big_path = root.join("huge.jsonl");
+        {
+            use std::io::Write as _;
+            let mut f = File::create(&big_path)?;
+            let pad = "x".repeat(1024);
+            for idx in 1..=4500 {
+                writeln!(f, "{{\"line\":{idx},\"pad\":\"{pad}\"}}")?;
+            }
+        }
+        assert!(fs::metadata(&big_path)?.len() > MAX_READ_BYTES);
+
+        // Unranged full read still refuses with actionable guidance.
+        let full_err = execute(base_input(root.clone(), "huge.jsonl"), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(full_err.contains("selector"), "{full_err}");
+
+        // Forward range streams lines 1..=2 cleanly.
+        let mut fwd = base_input(root.clone(), "huge.jsonl");
+        fwd.start_line = Some(1);
+        fwd.end_line = Some(2);
+        let fwd_out = execute(fwd, None, None)?;
+        assert!(fwd_out.contains("streamed slice"), "{fwd_out}");
+        assert!(fwd_out.contains("\"line\":1"), "{fwd_out}");
+        assert!(fwd_out.contains("\"line\":2"), "{fwd_out}");
+        assert!(!fwd_out.contains("\"line\":3"), "{fwd_out}");
+
+        // Tail selector streams last 2 lines cleanly.
+        let mut tail = base_input(root, "huge.jsonl");
+        tail.selector = Some("-2".into());
+        let tail_out = execute(tail, None, None)?;
+        assert!(tail_out.contains("4499:"), "{tail_out}");
+        assert!(tail_out.contains("4500:"), "{tail_out}");
+        assert!(!tail_out.contains("4498:"), "{tail_out}");
         Ok(())
     }
 }

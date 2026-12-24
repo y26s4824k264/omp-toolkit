@@ -795,6 +795,31 @@ mod tests {
         assert!(sources.iter().any(|s| s == "symbol"), "{fused}");
         assert!(sources.iter().any(|s| s == "warm_lsp"), "{fused}");
 
+        // Scoped `symbols` listing works without `query` when `path` filter is set.
+        let scoped = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "symbols".into(),
+            path: Some(PathBuf::from("src")),
+            query: None,
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: Some(true),
+            focus_files: None,
+            focus_query: None,
+            refresh: Some(false),
+            limit: Some(10),
+            max_bytes: None,
+        })?;
+        assert!(
+            scoped["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == "TargetStruct"),
+            "expected TargetStruct in scoped symbols list: {scoped}"
+        );
+
         unsafe {
             std::env::remove_var("OMP_INDEX_DIR");
         }

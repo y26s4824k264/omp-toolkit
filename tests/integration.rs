@@ -406,6 +406,21 @@ async fn mcp_exposes_lean_8_tool_surface_and_runs_persistent_lsp_and_dap() -> Re
         eager_schema_bytes <= 14_500,
         "7 eager tool schemas exceeded 14500B Antigravity budget: {eager_schema_bytes}B"
     );
+    // Ensure nested array schemas in `batch_edit` and `shell` are inlined (no `$ref`)
+    // so clients that strip `$defs` still show exact field names to the model.
+    for inlined_tool in ["batch_edit", "shell"] {
+        let tool = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == inlined_tool)
+            .with_context(|| format!("missing {inlined_tool} tool"))?;
+        let raw_schema = serde_json::to_string(&tool["inputSchema"])?;
+        assert!(
+            !raw_schema.contains("\"$ref\""),
+            "{inlined_tool} inputSchema still contains $ref (will collapse to items:{{}} in Antigravity): {raw_schema}"
+        );
+    }
 
     // 1b. Persistent shell, Code-Mode eval, and atomic batch_edit over MCP
     let sh_res: Value = serde_json::from_str(

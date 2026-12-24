@@ -68,8 +68,20 @@ pub fn resolve_in_root(root: &Path, input: &Path) -> Result<PathBuf> {
     } else {
         clean_root.join(input)
     };
-    let canonical = canonicalize_clean(&joined)
-        .with_context(|| format!("resolve path {}", input.display()))?;
+    let canonical = match canonicalize_clean(&joined) {
+        Ok(p) => p,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound
+                && let Some(hint) = suggest_existing_siblings(&clean_root, &joined)
+            {
+                bail!(
+                    "resolve path {}: No such file or directory ({hint})",
+                    input.display()
+                );
+            }
+            return Err(err).with_context(|| format!("resolve path {}", input.display()));
+        }
+    };
     ensure!(
         canonical.starts_with(&clean_root),
         "path escapes project root: {}",
@@ -242,6 +254,127 @@ pub fn read_utf8_file(path: &Path, max_bytes: u64) -> Result<String> {
         path.display()
     );
     String::from_utf8(bytes).with_context(|| format!("file is not valid UTF-8: {}", path.display()))
+}
+
+fn suggest_existing_siblings(clean_root: &Path, joined: &Path) -> Option<String> {
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if !normalized.starts_with(clean_root) || contains_git_dir(&normalized, clean_root) {
+        return None;
+    }
+
+    let missing_name = normalized
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_owned();
+    let missing_ext = Path::new(&missing_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let missing_stem = Path::new(&missing_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let mut cur = normalized.parent()?;
+    let mut target_dir = None;
+    let mut is_direct_parent = false;
+    for depth in 0..=2 {
+        if !cur.starts_with(clean_root) || contains_git_dir(cur, clean_root) {
+            return None;
+        }
+        if cur.is_dir()
+            && let Ok(canon_dir) = canonicalize_clean(cur)
+            && canon_dir.starts_with(clean_root)
+            && !contains_git_dir(&canon_dir, clean_root)
+        {
+            target_dir = Some(canon_dir);
+            is_direct_parent = depth == 0;
+            break;
+        }
+        if cur == clean_root {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let dir = target_dir?;
+
+    let mut entries: Vec<(u8, String)> = Vec::new();
+    let read_dir = fs::read_dir(&dir).ok()?;
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(
+            name.as_str(),
+            ".git" | "node_modules" | "target" | ".cache" | ".DS_Store"
+        ) {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        let display = if is_dir { format!("{name}/") } else { name.clone() };
+        let rank = if is_direct_parent {
+            let lower_name = name.to_ascii_lowercase();
+            let same_ext = missing_ext.as_deref().is_some_and(|ext| {
+                Path::new(&lower_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    == Some(ext)
+            });
+            let shares_stem = !missing_stem.is_empty()
+                && missing_stem.len() >= 2
+                && lower_name.contains(&missing_stem);
+            match (is_dir, same_ext, shares_stem) {
+                (false, true, true) => 0,
+                (false, true, false) => 1,
+                (false, false, true) => 2,
+                (false, false, false) => 3,
+                (true, _, true) => 4,
+                (true, _, false) => 5,
+            }
+        } else {
+            u8::from(!is_dir)
+        };
+        entries.push((rank, display));
+        if entries.len() >= 64 {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total = entries.len();
+    let max_show = 8;
+    let mut shown: Vec<String> = entries
+        .into_iter()
+        .take(max_show)
+        .map(|(_, d)| d)
+        .collect();
+    if total > max_show {
+        shown.push(format!("... (+{} more)", total - max_show));
+    }
+    let rel_dir = display_relative(clean_root, &dir);
+    let label = if rel_dir.is_empty() || rel_dir == "." {
+        ".".to_owned()
+    } else {
+        rel_dir
+    };
+    Some(format!("existing in {label}/: {}", shown.join(", ")))
 }
 
 fn contains_git_dir(path: &Path, root: &Path) -> bool {
@@ -425,6 +558,19 @@ pub fn resolve_lsp_position(
                 break;
             }
         }
+        if let Some(line_num) = line {
+            let nearest = find_nearest_symbol_lines(&lines, line_num, &pattern);
+            if nearest.is_empty() {
+                bail!("symbol '{sym_spec}' not found on line {line_num}; occurs nowhere in the file");
+            }
+            let joined = nearest
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = if nearest.len() == 1 { "line" } else { "lines" };
+            bail!("symbol '{sym_spec}' not found on line {line_num}; nearest: {label} {joined}");
+        }
         bail!("symbol '{sym_spec}' not found in document");
     }
 
@@ -440,6 +586,43 @@ pub fn resolve_lsp_position(
     }
     let first_non_ws = row.find(|c: char| !c.is_whitespace()).unwrap_or(0);
     Ok((line_num - 1, utf8_col_to_utf16(row, first_non_ws)))
+}
+
+fn find_nearest_symbol_lines(lines: &[&str], target_line_1based: u32, pattern: &str) -> Vec<u32> {
+    let total = lines.len() as i64;
+    let target = target_line_1based as i64;
+    for case_insensitive in [false, true] {
+        let Ok(re) = RegexBuilder::new(pattern)
+            .case_insensitive(case_insensitive)
+            .build()
+        else {
+            return Vec::new();
+        };
+        let mut nearest = Vec::with_capacity(3);
+        let mut before = (target - 1).min(total);
+        let mut after = (target + 1).max(1);
+        while nearest.len() < 3 && (before >= 1 || after <= total) {
+            let take_before = after > total || (before >= 1 && (target - before) <= (after - target));
+            let candidate = if take_before {
+                let c = before;
+                before -= 1;
+                c
+            } else {
+                let c = after;
+                after += 1;
+                c
+            };
+            if let Some(row) = lines.get((candidate - 1) as usize)
+                && re.is_match(row)
+            {
+                nearest.push(candidate as u32);
+            }
+        }
+        if !nearest.is_empty() {
+            return nearest;
+        }
+    }
+    Vec::new()
 }
 
 fn parse_symbol_spec(spec: &str) -> (&str, usize) {
@@ -535,5 +718,72 @@ mod tests {
             strip_windows_verbatim_str(r"C:\Users\demo"),
             r"C:\Users\demo"
         );
+    }
+
+    #[test]
+    fn resolve_in_root_suggests_siblings_on_not_found_and_respects_root_boundary() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = resolve_root(tmp.path())?;
+        fs::create_dir_all(root.join("backend/core/lineage"))?;
+        fs::create_dir_all(root.join("backend/app/data_collect"))?;
+        fs::create_dir_all(root.join(".git"))?;
+        fs::write(root.join("backend/core/lineage/model.go"), "package lineage\n")?;
+        fs::write(root.join("backend/core/lineage/recorder.go"), "package lineage\n")?;
+        fs::write(root.join("backend/app/register.go"), "package app\n")?;
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+
+        let err1 = resolve_in_root(&root, Path::new("backend/core/lineage/lineage.go"))
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("existing in backend/core/lineage/:"), "{err1}");
+        assert!(err1.contains("model.go"), "{err1}");
+        assert!(err1.contains("recorder.go"), "{err1}");
+
+        let err2 = resolve_in_root(&root, Path::new("backend/app/init.go"))
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("existing in backend/app/:"), "{err2}");
+        assert!(err2.contains("register.go"), "{err2}");
+
+        let err_missing_dir = resolve_in_root(&root, Path::new("backend/app/no_such_dir/file.go"))
+            .unwrap_err()
+            .to_string();
+        assert!(err_missing_dir.contains("existing in backend/app/:"), "{err_missing_dir}");
+
+        let err_escape = resolve_in_root(&root, Path::new("../definitely_outside.txt"))
+            .unwrap_err()
+            .to_string();
+        assert!(!err_escape.contains("existing in"), "{err_escape}");
+
+        let err_git = resolve_in_root(&root, Path::new(".git/missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(!err_git.contains("existing in"), "{err_git}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_lsp_position_suggests_nearest_lines_when_symbol_misses_target_line() {
+        let err1 = resolve_lsp_position("run();\nstop();\n", Some(2), None, Some("run"))
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("nearest: line 1"), "{err1}");
+
+        let multi = "run();\n\nrun();\n\nrun();\n\nrun();\nrun();\n";
+        let err2 = resolve_lsp_position(multi, Some(6), None, Some("run"))
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("nearest: lines 5, 7, 8"), "{err2}");
+
+        let err3 = resolve_lsp_position("RUNNER();\n\nRUN();\n", Some(2), None, Some("run"))
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("nearest: line 3"), "{err3}");
+
+        let err4 = resolve_lsp_position("alpha();\nbeta();\n", Some(1), None, Some("missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(err4.contains("occurs nowhere in the file"), "{err4}");
     }
 }

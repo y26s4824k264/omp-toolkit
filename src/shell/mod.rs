@@ -38,6 +38,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_BATCH_COMMANDS: usize = 12;
 const MAX_BATCH_CONCURRENCY: usize = 6;
 const MAX_RAW_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MCP_SHELL_TIMEOUT_SEC: u64 = 150;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ShellKey {
@@ -191,14 +192,17 @@ impl ShellPool {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub struct BatchShellItem {
     /// Optional label.
+    #[serde(alias = "label", alias = "id")]
     pub name: Option<String>,
     /// Shell command.
+    #[serde(alias = "cmd")]
     pub command: String,
     /// Working directory override.
     pub cwd: Option<PathBuf>,
-    /// Timeout seconds (1..=600).
+    /// Timeout seconds (1..=150).
     pub timeout_sec: Option<u64>,
 }
 
@@ -210,7 +214,7 @@ pub struct ShellInput {
     pub root: PathBuf,
     /// Command to run in persistent session.
     pub command: Option<String>,
-    /// Batch: 1..=12 concurrent commands.
+    /// Batch: 1..=12 concurrent `[{command, cwd?, name?, timeout_sec?}]`.
     pub commands: Option<Vec<BatchShellItem>>,
     /// Session ID (default: `"default"`).
     pub session_id: Option<String>,
@@ -218,7 +222,7 @@ pub struct ShellInput {
     pub cwd: Option<PathBuf>,
     /// Extra environment variables.
     pub env: Option<HashMap<String, String>>,
-    /// Timeout seconds (1..=600, default: 60).
+    /// Timeout seconds (1..=150, default: 60; use native run_command for >150s).
     pub timeout_sec: Option<u64>,
     /// Auto-minimize output (default: true).
     pub minimize: Option<bool>,
@@ -290,7 +294,8 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
         .max_bytes
         .unwrap_or(DEFAULT_INLINE_MAX_BYTES)
         .clamp(500, 32_000);
-    let default_timeout_sec = input.timeout_sec.unwrap_or(60).clamp(1, 600);
+    let requested_timeout_sec = input.timeout_sec.unwrap_or(60);
+    let default_timeout_sec = requested_timeout_sec.clamp(1, MAX_MCP_SHELL_TIMEOUT_SEC);
     let track_changes = input.track_changes.unwrap_or(false);
 
     if let Some(batch) = input.commands {
@@ -397,6 +402,11 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
     if let Some(changed) = changed_files {
         payload["changed_files"] = json!(changed);
     }
+    if run_res.timed_out && requested_timeout_sec > MAX_MCP_SHELL_TIMEOUT_SEC {
+        payload["note"] = json!(
+            "timeout capped at 150s to stay within MCP 180s RPC deadline; use native run_command for longer jobs"
+        );
+    }
     Ok(payload)
 }
 
@@ -451,7 +461,10 @@ async fn run_batch(
                 },
                 None => root_buf.display().to_string(),
             };
-            let timeout_sec = item.timeout_sec.unwrap_or(default_timeout_sec).clamp(1, 600);
+            let timeout_sec = item
+                .timeout_sec
+                .unwrap_or(default_timeout_sec)
+                .clamp(1, MAX_MCP_SHELL_TIMEOUT_SEC);
             let timeout_ms = u32::try_from(timeout_sec * 1000).unwrap_or(u32::MAX);
             let (tx, rx) = flume::unbounded::<String>();
             let drain_task = tokio::spawn(async move { drain_chunks(rx).await });
@@ -924,6 +937,17 @@ mod tests {
         assert_eq!(res["mode"], "batch");
         assert_eq!(res["all_passed"], true);
         assert_eq!(res["count"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_shell_item_accepts_common_aliases() -> Result<()> {
+        let item: BatchShellItem = serde_json::from_value(json!({
+            "label": "check",
+            "cmd": "echo ok"
+        }))?;
+        assert_eq!(item.name.as_deref(), Some("check"));
+        assert_eq!(item.command, "echo ok");
         Ok(())
     }
 }

@@ -565,7 +565,7 @@ impl LspClient {
         if matches!(method, "initialize" | "shutdown") {
             return self.request_once(method, params, req_timeout).await;
         }
-        // Retry transient JSON-RPC -32801 (ContentModified) responses after recent file edits (#23702).
+        // Retry transient JSON-RPC -32801 (ContentModified) / -32802 (ServerCancelled) responses (#23702, #24090).
         const BACKOFF_MS: [Option<u64>; 4] = [Some(50), Some(100), Some(200), None];
         let deadline = Instant::now() + req_timeout;
         for delay_ms in BACKOFF_MS {
@@ -576,7 +576,7 @@ impl LspClient {
                 Ok(val) => return Ok(val),
                 Err(err)
                     if let Some(ms) = delay_ms
-                        && is_content_modified_error(&err)
+                        && is_retryable_lsp_error(&err)
                         && !self.is_dead() =>
                 {
                     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -650,8 +650,9 @@ impl LspClient {
     }
 }
 
-fn is_content_modified_error(err: &anyhow::Error) -> bool {
-    err.to_string().contains("LSP error (-32801):")
+fn is_retryable_lsp_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("LSP error (-32801):") || msg.contains("LSP error (-32802):")
 }
 
 fn filter_diagnostics_for_line(items: &[Value], line_0based: u32) -> Vec<Value> {

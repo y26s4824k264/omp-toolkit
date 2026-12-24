@@ -137,9 +137,30 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                 !targets.is_empty(),
                 "diagnostics requires `file` or `files`"
             );
+            let batch_deadline =
+                Instant::now() + timeout.clamp(Duration::from_secs(5), Duration::from_secs(120));
             let mut reports = Vec::with_capacity(targets.len());
             for abs in targets {
                 let display = display_relative(&root, &abs);
+                let Some(rem) = batch_deadline.checked_duration_since(Instant::now()) else {
+                    reports.push(json!({
+                        "file": display,
+                        "status": "budget_exhausted",
+                        "diagnostics": [],
+                        "note": "Shared LSP diagnostics batch deadline reached; re-run on remaining files.",
+                    }));
+                    continue;
+                };
+                if rem < Duration::from_secs(1) {
+                    reports.push(json!({
+                        "file": display,
+                        "status": "budget_exhausted",
+                        "diagnostics": [],
+                        "note": "Shared LSP diagnostics batch deadline reached; re-run on remaining files.",
+                    }));
+                    continue;
+                }
+                let file_timeout = timeout.min(rem);
                 let candidates = select_servers(&defs, &root, Some(&abs), "diagnostics");
                 if candidates.is_empty() {
                     reports.push(json!({
@@ -162,16 +183,27 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                 let mut indexing_servers = Vec::new();
                 let mut errors = Vec::new();
                 for srv in selected {
-                    match get_or_start_server(pool, &defs, &root, srv, timeout, idle_timeout).await {
+                    let Some(srv_rem) = batch_deadline.checked_duration_since(Instant::now()) else {
+                        errors.push(format!("{}: batch deadline reached", srv.def.name));
+                        break;
+                    };
+                    let step_timeout = file_timeout.min(srv_rem);
+                    match get_or_start_server(pool, &defs, &root, srv, step_timeout, idle_timeout)
+                        .await
+                    {
                         Ok(client) => {
                             let _ = client.reconcile_open_files().await;
                             let finished_index = client
-                                .wait_for_index(timeout.min(Duration::from_secs(5)))
+                                .wait_for_index(step_timeout.min(Duration::from_secs(5)))
                                 .await;
                             if !finished_index || !client.active_progress_tokens().await.is_empty() {
                                 indexing_servers.push(srv.def.name.clone());
                             }
-                            match client.diagnostics(&abs, timeout).await {
+                            let diag_budget = batch_deadline
+                                .checked_duration_since(Instant::now())
+                                .unwrap_or(Duration::from_millis(200))
+                                .min(step_timeout);
+                            match client.diagnostics(&abs, diag_budget).await {
                                 Ok(items) => {
                                     servers_used.push(srv.def.name.clone());
                                     for item in items {

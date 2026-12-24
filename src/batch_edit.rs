@@ -39,10 +39,13 @@ const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 const DRIFT_RECOVERY_LINES: usize = 50;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub struct EditHunk {
     /// Exact literal text to replace.
+    #[serde(alias = "old_text", alias = "old")]
     pub target: String,
     /// Replacement text.
+    #[serde(alias = "new_text", alias = "new")]
     pub replacement: String,
     /// Optional 1-based start line.
     pub start_line: Option<usize>,
@@ -53,8 +56,10 @@ pub struct EditHunk {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub struct FileEditSpec {
     /// Relative target file path.
+    #[serde(alias = "file")]
     pub path: PathBuf,
     /// Literal hunks (XOR `create`).
     pub hunks: Option<Vec<EditHunk>>,
@@ -74,7 +79,7 @@ pub struct BatchEditInput {
     /// Script/JSON payload for `omp-edit` modes (e.g. `[file#TAG]\nPUT 5.=7:\n+line`).
     #[serde(default)]
     pub payload: Option<String>,
-    /// 1..=50 file specs for `"hunks"` mode.
+    /// 1..=50 specs (`hunks` mode): `[{path, hunks:[{target,replacement,start_line?,end_line?,replace_all?}] | create, overwrite?}]`.
     #[serde(default)]
     pub edits: Vec<FileEditSpec>,
     /// Allow editing auto-generated files (default: false).
@@ -1334,6 +1339,19 @@ mod tests {
             .collect::<String>();
         assert!(src.contains("val = 42"), "{src}");
         pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[test]
+    fn batch_edit_accepts_common_field_aliases() -> Result<()> {
+        let spec: FileEditSpec = serde_json::from_value(json!({
+            "file": "src/demo.rs",
+            "hunks": [{ "old_text": "foo", "new_text": "bar" }]
+        }))?;
+        assert_eq!(spec.path, PathBuf::from("src/demo.rs"));
+        let hunks = spec.hunks.unwrap();
+        assert_eq!(hunks[0].target, "foo");
+        assert_eq!(hunks[0].replacement, "bar");
         Ok(())
     }
 }
