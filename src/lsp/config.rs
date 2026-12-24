@@ -2,13 +2,16 @@
 //! plus optional project overrides (`.omp/lsp.json`, `.lsp.json`, `lsp.json`).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env, fs,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result};
 use globset::Glob;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -256,6 +259,11 @@ pub fn select_servers(
         let workspace_root = marker_idx
             .map(|i| dirs[i].clone())
             .unwrap_or_else(|| root.to_path_buf());
+        let binary = if def.name == "rust-analyzer" {
+            resolve_rust_analyzer_binary(binary, &workspace_root)
+        } else {
+            binary
+        };
         let args = def
             .args
             .iter()
@@ -696,6 +704,167 @@ fn resolve_executable(command: &str, ancestor_dirs: &[PathBuf]) -> Option<PathBu
     resolve_executable_with_policy(command, ancestor_dirs, !local_binaries_disabled())
 }
 
+fn rust_analyzer_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    }
+}
+
+fn rustup_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "rustup.exe"
+    } else {
+        "rustup"
+    }
+}
+
+fn is_rustup_proxy(binary: &Path) -> Option<PathBuf> {
+    let parent = binary.parent()?;
+    if let Ok(target) = fs::read_link(binary)
+        && target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(rustup_exe_name()) || n.eq_ignore_ascii_case("rustup"))
+    {
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            parent.join(target)
+        };
+        if is_executable(&resolved) {
+            return Some(resolved);
+        }
+    }
+
+    let in_cargo_bin = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(".cargo"));
+    if in_cargo_bin {
+        let sibling = parent.join(rustup_exe_name());
+        if is_executable(&sibling) {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+fn probe_rustup_which(rustup_bin: &Path, workspace_root: &Path, toolchain: Option<&str>) -> Option<PathBuf> {
+    let mut cmd = Command::new(rustup_bin);
+    cmd.arg("which");
+    if let Some(tc) = toolchain {
+        cmd.arg("--toolchain").arg(tc);
+    }
+    cmd.arg("rust-analyzer")
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let path = PathBuf::from(text.trim());
+    is_executable(&path).then_some(path)
+}
+
+fn rustup_toolchains_dir() -> Option<PathBuf> {
+    if let Ok(home) = env::var("RUSTUP_HOME")
+        && !home.trim().is_empty()
+    {
+        return Some(PathBuf::from(home).join("toolchains"));
+    }
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".rustup").join("toolchains"))
+}
+
+fn find_rust_analyzer_in_toolchains_dir(toolchains_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(toolchains_dir).ok()?;
+    let mut candidates: Vec<(u8, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let bin = path.join("bin").join(rust_analyzer_exe_name());
+        if !is_executable(&bin) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let rank = if lower.starts_with("stable") {
+            0
+        } else if lower.starts_with("default") {
+            1
+        } else if !lower.starts_with("nightly") {
+            2
+        } else {
+            3
+        };
+        candidates.push((rank, name, bin));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, bin)| bin)
+}
+
+fn find_non_proxy_rust_analyzer_in_path(proxy_binary: &Path) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    let proxy_canon = fs::canonicalize(proxy_binary).ok();
+    for dir in env::split_paths(&path_var) {
+        let cand = dir.join(rust_analyzer_exe_name());
+        if !is_executable(&cand) {
+            continue;
+        }
+        if is_rustup_proxy(&cand).is_some() {
+            continue;
+        }
+        if let Some(ref p_canon) = proxy_canon
+            && fs::canonicalize(&cand).ok().as_ref() == Some(p_canon)
+        {
+            continue;
+        }
+        return Some(cand);
+    }
+    None
+}
+
+/// Resolve a concrete `rust-analyzer` binary when `binary` is a `rustup` proxy and the
+/// workspace pins a toolchain (via `rust-toolchain.toml` or override) that lacks the
+/// `rust-analyzer` component.
+fn resolve_rust_analyzer_binary(binary: PathBuf, workspace_root: &Path) -> PathBuf {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let Some(rustup_bin) = is_rustup_proxy(&binary) else {
+        return binary;
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().get(workspace_root).cloned()
+        && is_executable(&cached)
+    {
+        return cached;
+    }
+
+    let resolved = probe_rustup_which(&rustup_bin, workspace_root, None)
+        .or_else(|| probe_rustup_which(&rustup_bin, workspace_root, Some("stable")))
+        .or_else(|| rustup_toolchains_dir().and_then(|d| find_rust_analyzer_in_toolchains_dir(&d)))
+        .or_else(|| find_non_proxy_rust_analyzer_in_path(&binary))
+        .unwrap_or(binary);
+
+    cache
+        .lock()
+        .insert(workspace_root.to_path_buf(), resolved.clone());
+    resolved
+}
+
 fn resolve_executable_with_policy(
     command: &str,
     ancestor_dirs: &[PathBuf],
@@ -969,6 +1138,26 @@ mod tests {
             Some(expected_bin)
         );
         assert_eq!(resolve_executable_with_policy(fake_name, &dirs, false), None);
+        Ok(())
+    }
+
+    #[test]
+    fn find_rust_analyzer_in_toolchains_dir_prefers_stable_and_skips_missing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tc_dir = tmp.path().join("toolchains");
+        fs::create_dir_all(tc_dir.join("1.97.1-aarch64-apple-darwin").join("bin"))?;
+        let nightly_bin = tc_dir.join("nightly-2026-11-08-aarch64-apple-darwin").join("bin");
+        let stable_bin = tc_dir.join("stable-aarch64-apple-darwin").join("bin");
+        fs::create_dir_all(&nightly_bin)?;
+        fs::create_dir_all(&stable_bin)?;
+
+        let _nightly = create_fake_bin(&nightly_bin, "rust-analyzer")?;
+        let expected_stable = create_fake_bin(&stable_bin, "rust-analyzer")?;
+
+        assert_eq!(
+            find_rust_analyzer_in_toolchains_dir(&tc_dir),
+            Some(expected_stable)
+        );
         Ok(())
     }
 }

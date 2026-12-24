@@ -217,14 +217,27 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                     }
                 }
                 let indexing_in_progress = !indexing_servers.is_empty();
+                let (capped_diags, total_count, error_count, warning_count) =
+                    prioritize_and_cap_diagnostics(all_diags, MAX_DIAGNOSTICS_PER_FILE);
                 let mut report = json!({
                     "file": display,
                     "servers": servers_used,
-                    "error_count": all_diags.iter().filter(|d| d["severity"] == "error").count(),
-                    "diagnostics": all_diags,
+                    "error_count": error_count,
+                    "diagnostics": capped_diags,
                     "indexing_in_progress": indexing_in_progress,
                     "server_errors": errors,
                 });
+                if warning_count > 0 {
+                    report["warning_count"] = json!(warning_count);
+                }
+                if total_count > MAX_DIAGNOSTICS_PER_FILE {
+                    let omitted = total_count - MAX_DIAGNOSTICS_PER_FILE;
+                    report["total_diagnostics"] = json!(total_count);
+                    report["omitted_count"] = json!(omitted);
+                    report["truncation_note"] = json!(format!(
+                        "Showing top {MAX_DIAGNOSTICS_PER_FILE} diagnostics (errors prioritized; {omitted} lower-priority items omitted)."
+                    ));
+                }
                 if indexing_in_progress {
                     report["indexing_servers"] = json!(indexing_servers);
                     report["note"] = json!("Language server is still indexing; diagnostics may be incomplete until indexing completes (check `lsp` action `status`).");
@@ -976,6 +989,49 @@ pub async fn collect_post_edit_diagnostics(
     None
 }
 
+const MAX_DIAGNOSTICS_PER_FILE: usize = 50;
+
+fn diagnostic_severity_rank(item: &Value) -> u8 {
+    match item.get("severity").and_then(Value::as_str) {
+        Some("error") => 0,
+        Some("warning") => 1,
+        Some("info") => 2,
+        Some("hint") => 3,
+        _ => 4,
+    }
+}
+
+fn prioritize_and_cap_diagnostics(
+    mut diags: Vec<Value>,
+    limit: usize,
+) -> (Vec<Value>, usize, usize, usize) {
+    let total_count = diags.len();
+    let error_count = diags
+        .iter()
+        .filter(|d| d.get("severity").and_then(Value::as_str) == Some("error"))
+        .count();
+    let warning_count = diags
+        .iter()
+        .filter(|d| d.get("severity").and_then(Value::as_str) == Some("warning"))
+        .count();
+    diags.sort_by(|a, b| {
+        diagnostic_severity_rank(a)
+            .cmp(&diagnostic_severity_rank(b))
+            .then_with(|| {
+                a.get("line")
+                    .and_then(Value::as_u64)
+                    .cmp(&b.get("line").and_then(Value::as_u64))
+            })
+            .then_with(|| {
+                a.get("column")
+                    .and_then(Value::as_u64)
+                    .cmp(&b.get("column").and_then(Value::as_u64))
+            })
+    });
+    diags.truncate(limit);
+    (diags, total_count, error_count, warning_count)
+}
+
 fn format_diagnostic(server: &str, item: &Value) -> Value {
     let sev = match item.get("severity").and_then(Value::as_u64) {
         Some(1) => "error",
@@ -1051,4 +1107,42 @@ fn simplify_location_item(root: &Path, item: Value) -> Value {
         return obj;
     }
     item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prioritize_and_cap_diagnostics_keeps_errors_first() {
+        let mut items = Vec::new();
+        for i in 0..80u64 {
+            items.push(json!({
+                "server": "gopls",
+                "severity": if i % 2 == 0 { "warning" } else { "hint" },
+                "line": i + 1,
+                "column": 1,
+                "message": format!("note {i}"),
+            }));
+        }
+        for i in 0..5u64 {
+            items.push(json!({
+                "server": "gopls",
+                "severity": "error",
+                "line": 200 + i,
+                "column": 1,
+                "message": format!("err {i}"),
+            }));
+        }
+
+        let (capped, total, errs, warns) = prioritize_and_cap_diagnostics(items, 50);
+        assert_eq!(total, 85);
+        assert_eq!(errs, 5);
+        assert_eq!(warns, 40);
+        assert_eq!(capped.len(), 50);
+        for d in &capped[..5] {
+            assert_eq!(d["severity"], "error");
+        }
+        assert_eq!(capped[5]["severity"], "warning");
+    }
 }

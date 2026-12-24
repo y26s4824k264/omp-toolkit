@@ -42,10 +42,10 @@ const DRIFT_RECOVERY_LINES: usize = 50;
 #[schemars(inline)]
 pub struct EditHunk {
     /// Exact literal text to replace.
-    #[serde(alias = "old_text", alias = "old")]
+    #[serde(alias = "old_text", alias = "old", alias = "old_code")]
     pub target: String,
     /// Replacement text.
-    #[serde(alias = "new_text", alias = "new")]
+    #[serde(alias = "new_text", alias = "new", alias = "new_code")]
     pub replacement: String,
     /// Optional 1-based start line.
     pub start_line: Option<usize>,
@@ -757,7 +757,8 @@ fn stage_one(
                     }
                 }
                 if all.is_empty() {
-                    bail!("hunk #{hunk_no}: target text not found in {display}");
+                    let hint = closest_match_hint(&working, &target);
+                    bail!("hunk #{hunk_no}: target text not found in {display}{hint}");
                 }
                 let lines = format_match_lines(&working, &all);
                 bail!(
@@ -780,7 +781,8 @@ fn stage_one(
         } else {
             let all = find_matches(&working, &target);
             if all.is_empty() {
-                bail!("hunk #{hunk_no}: target text not found in {display}");
+                let hint = closest_match_hint(&working, &target);
+                bail!("hunk #{hunk_no}: target text not found in {display}{hint}");
             }
             if replace_all {
                 working = apply_offsets(&working, &all, target.len(), &replacement);
@@ -829,6 +831,72 @@ fn find_matches(haystack: &str, needle: &str) -> Vec<usize> {
         offset = pos + needle.len();
     }
     out
+}
+
+fn line_tokens(s: &str) -> HashSet<String> {
+    s.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn closest_match_hint(haystack: &str, needle: &str) -> String {
+    let trimmed_lines: Vec<&str> = needle
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let Some(anchor) = trimmed_lines
+        .iter()
+        .copied()
+        .find(|l| l.len() >= 4)
+        .or_else(|| trimmed_lines.iter().copied().max_by_key(|l| l.len()))
+    else {
+        return String::new();
+    };
+    let anchor_tokens = line_tokens(anchor);
+    let mut best: Vec<(u32, usize, &str)> = Vec::new();
+
+    for (idx, line) in haystack.lines().take(5000).enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let score = if trimmed == anchor {
+            100
+        } else if trimmed.len() >= 6 && (trimmed.contains(anchor) || anchor.contains(trimmed)) {
+            85
+        } else if !anchor_tokens.is_empty() {
+            let cand_tokens = line_tokens(trimmed);
+            if cand_tokens.is_empty() {
+                0
+            } else {
+                let inter = anchor_tokens.intersection(&cand_tokens).count();
+                let union = anchor_tokens.len() + cand_tokens.len() - inter;
+                (inter * 100).checked_div(union).unwrap_or(0) as u32
+            }
+        } else {
+            0
+        };
+        if score >= 50 {
+            best.push((score, idx + 1, trimmed));
+        }
+    }
+
+    if best.is_empty() {
+        return String::new();
+    }
+    best.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let summary: Vec<String> = best
+        .into_iter()
+        .take(2)
+        .map(|(_, line_no, text)| {
+            let preview: String = text.chars().take(80).collect();
+            let ellipsis = if text.chars().count() > 80 { "..." } else { "" };
+            format!("L{line_no}: \"{preview}{ellipsis}\"")
+        })
+        .collect();
+    format!(" (closest line(s): {})", summary.join(", "))
 }
 
 fn apply_offsets(source: &str, offsets: &[usize], needle_len: usize, replacement: &str) -> String {
@@ -1346,12 +1414,53 @@ mod tests {
     fn batch_edit_accepts_common_field_aliases() -> Result<()> {
         let spec: FileEditSpec = serde_json::from_value(json!({
             "file": "src/demo.rs",
-            "hunks": [{ "old_text": "foo", "new_text": "bar" }]
+            "hunks": [
+                { "old_text": "foo", "new_text": "bar" },
+                { "old_code": "baz", "new_code": "qux" }
+            ]
         }))?;
         assert_eq!(spec.path, PathBuf::from("src/demo.rs"));
         let hunks = spec.hunks.unwrap();
         assert_eq!(hunks[0].target, "foo");
         assert_eq!(hunks[0].replacement, "bar");
+        assert_eq!(hunks[1].target, "baz");
+        assert_eq!(hunks[1].replacement, "qux");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_edit_not_found_reports_closest_line_hint() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = resolve_root(tmp.path())?;
+        fs::write(
+            root.join("demo.rs"),
+            "fn alpha() {}\nfn compute_widget_score(x: i32) -> i32 {\n    x + 1\n}\n",
+        )?;
+        let pool = ShellPool::new();
+        let err = execute(
+            &pool,
+            BatchEditInput {
+                root,
+                edits: vec![FileEditSpec {
+                    path: PathBuf::from("demo.rs"),
+                    hunks: Some(vec![EditHunk {
+                        target: "fn compute_widget_score(x: i64) -> i64 {".into(),
+                        replacement: "fn compute_widget_score(x: i64) -> i64 { // updated".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: None,
+                    }]),
+                    create: None,
+                    overwrite: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("closest line(s): L2:"), "{err}");
+        pool.shutdown_all().await;
         Ok(())
     }
 }

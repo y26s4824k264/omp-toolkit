@@ -1102,7 +1102,7 @@ pub fn run_json_query(display: &str, raw: &str, filter_src: &str, limit: usize) 
                 path: (),
             },
         )
-        .map_err(|errs| anyhow!("invalid jq query '{filter_src}': {errs:?}"))?;
+        .map_err(|errs| anyhow!("invalid jq query '{filter_src}': {}", format_jaq_load_errors(errs)))?;
     let extra_funs = [
         native::run::<JustLut<Val>>(("debug", native::v(0), |cv| box_once(Ok(cv.1)))),
         native::run::<JustLut<Val>>(("halt_error", native::v(1), |_cv| {
@@ -1117,7 +1117,12 @@ pub fn run_json_query(display: &str, raw: &str, filter_src: &str, limit: usize) 
                 .chain(extra_funs),
         )
         .compile(modules)
-        .map_err(|errs| anyhow!("compile jq query '{filter_src}': {errs:?}"))?;
+        .map_err(|errs| {
+            anyhow!(
+                "compile jq query '{filter_src}': {}",
+                format_jaq_compile_errors(errs)
+            )
+        })?;
 
     let inputs = parse_json_or_jsonl(raw, display)?;
     let ctx = Ctx::<JustLut<Val>>::new(&filter.lut, Vars::new([]));
@@ -1130,7 +1135,7 @@ pub fn run_json_query(display: &str, raw: &str, filter_src: &str, limit: usize) 
                 truncated = true;
                 break 'outer;
             }
-            let val = out.map_err(|e| anyhow!("jq evaluation error: {e:?}"))?;
+            let val = out.map_err(|e| anyhow!("jq evaluation error: {}", format_jaq_exn(e)))?;
             let serde_val: Value = serde_json::from_str(&val.to_string())
                 .unwrap_or_else(|_| Value::String(val.to_string()));
             results.push(serde_val);
@@ -1149,6 +1154,70 @@ pub fn run_json_query(display: &str, raw: &str, filter_src: &str, limit: usize) 
         })
     };
     Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+fn format_jaq_load_errors<P>(errs: jaq_core::load::Errors<&str, P>) -> String {
+    let mut parts = Vec::new();
+    for (file, err) in errs {
+        match err {
+            jaq_core::load::Error::Io(io_errs) => {
+                for (_, msg) in io_errs {
+                    parts.push(msg);
+                }
+            }
+            jaq_core::load::Error::Parse(parse_errs) => {
+                for (msg, span) in parse_errs {
+                    if let Some((start, end)) = span {
+                        let snippet = file.code.get(start..end).unwrap_or("").trim();
+                        if snippet.is_empty() {
+                            parts.push(format!("{msg} at byte {start}"));
+                        } else {
+                            parts.push(format!("{msg} near '{snippet}' (byte {start})"));
+                        }
+                    } else {
+                        parts.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        "syntax error".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn format_jaq_compile_errors<P>(errs: jaq_core::compile::Errors<&str, P>) -> String {
+    let mut parts = Vec::new();
+    for (_, list) in errs {
+        for (at, msg) in list {
+            let trimmed = at.trim();
+            if trimmed.is_empty() {
+                parts.push(msg.to_string());
+            } else {
+                parts.push(format!("{msg}: '{trimmed}'"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "compile error".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn format_jaq_exn(exn: Exn<'_, Val>) -> String {
+    match exn.get_err() {
+        Ok(err) => match err.into_val() {
+            Val::TStr(bytes) | Val::BStr(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            other => other.to_string(),
+        },
+        Err(other) => match other.get_halt() {
+            Ok(code) => format!("halted with exit code {code}"),
+            Err(e) => format!("{e:?}"),
+        },
+    }
 }
 
 fn parse_json_or_jsonl(raw: &str, display: &str) -> Result<Vec<Val>> {
@@ -1720,5 +1789,26 @@ mod tests {
         assert!(tail_out.contains("4500:"), "{tail_out}");
         assert!(!tail_out.contains("4498:"), "{tail_out}");
         Ok(())
+    }
+
+    #[test]
+    fn jaq_errors_are_human_readable() {
+        let parse_err = run_json_query("a.json", "{}", "keys; (", 10)
+            .unwrap_err()
+            .to_string();
+        assert!(!parse_err.contains("File {"), "{parse_err}");
+
+        let compile_err = run_json_query("a.json", "{}", "nonexistent_filter_xyz", 10)
+            .unwrap_err()
+            .to_string();
+        assert!(!compile_err.contains("File {"), "{compile_err}");
+        assert!(compile_err.contains("nonexistent_filter_xyz"), "{compile_err}");
+
+        let eval_err = run_json_query("a.json", "{}", ".missing[]", 10)
+            .unwrap_err()
+            .to_string();
+        assert!(!eval_err.contains("Exn("), "{eval_err}");
+        assert!(!eval_err.contains("TStr("), "{eval_err}");
+        assert!(eval_err.contains("Cannot iterate over null"), "{eval_err}");
     }
 }

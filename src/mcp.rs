@@ -274,7 +274,8 @@ impl ServerHandler for OmpMcpServer {
     }
 }
 
-/// Serve the MCP server over stdio until EOF, then shut down all warm LSP/DAP/Shell/Eval processes.
+/// Serve the MCP server over stdio until EOF or shutdown signal, then cleanly stop
+/// all warm LSP/DAP/Shell/Eval processes and exit with status 0.
 pub async fn serve_stdio() -> Result<()> {
     let server = OmpMcpServer::new();
     let cleanup = server.clone();
@@ -282,13 +283,42 @@ pub async fn serve_stdio() -> Result<()> {
     let shell_reaper = server.shell_pool.spawn_idle_reaper(Duration::from_secs(60));
     let eval_reaper = server.eval_pool.spawn_idle_reaper(Duration::from_secs(60));
     let running = server.serve(stdio()).await?;
+    let cancel = running.cancellation_token();
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        cancel.cancel();
+    });
     let wait_res = running.waiting().await;
+    signal_task.abort();
     lsp_reaper.abort();
     shell_reaper.abort();
     eval_reaper.abort();
-    cleanup.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), cleanup.shutdown()).await;
     wait_res?;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn text_result_budgeted(label: &str, max_bytes: usize, result: Result<String>) -> CallToolResult {

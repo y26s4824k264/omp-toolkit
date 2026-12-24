@@ -17,7 +17,9 @@ use anyhow::{Context, Result, bail, ensure};
 use futures::future::join_all;
 use omp_shell::{
     ApprovalDialect, Shell, ShellExecuteOptions, ShellOptions, ShellRunOptions, analyze_approval,
-    cancel::CancelToken, execute_shell, minimizer::MinimizerOptions,
+    cancel::{AbortReason, AbortToken, CancelToken},
+    execute_shell,
+    minimizer::MinimizerOptions,
 };
 use omp_vfs::Fs;
 use rmcp::schemars::{self, JsonSchema};
@@ -39,6 +41,27 @@ const MAX_BATCH_COMMANDS: usize = 12;
 const MAX_BATCH_CONCURRENCY: usize = 6;
 const MAX_RAW_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MCP_SHELL_TIMEOUT_SEC: u64 = 150;
+const EXPLICIT_BUSY_WAIT: Duration = Duration::from_secs(2);
+
+struct CancelOnDrop(Option<AbortToken>);
+
+impl CancelOnDrop {
+    fn new(token: AbortToken) -> Self {
+        Self(Some(token))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.abort(AbortReason::Signal);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ShellKey {
@@ -49,6 +72,7 @@ struct ShellKey {
 struct PooledShell {
     shell: Arc<Shell>,
     initialized: Arc<AtomicBool>,
+    busy: Arc<Mutex<()>>,
     last_used: Instant,
     idle_timeout: Duration,
 }
@@ -71,7 +95,11 @@ impl ShellPool {
         Self::default()
     }
 
-    async fn get_or_create(&self, root: &Path, session_id: &str) -> (Arc<Shell>, Arc<AtomicBool>) {
+    async fn get_or_create(
+        &self,
+        root: &Path,
+        session_id: &str,
+    ) -> (Arc<Shell>, Arc<AtomicBool>, Arc<Mutex<()>>) {
         let key = ShellKey {
             root: root.to_path_buf(),
             session_id: session_id.to_owned(),
@@ -79,7 +107,11 @@ impl ShellPool {
         let mut guard = self.sessions.lock().await;
         if let Some(entry) = guard.get_mut(&key) {
             entry.last_used = Instant::now();
-            return (Arc::clone(&entry.shell), Arc::clone(&entry.initialized));
+            return (
+                Arc::clone(&entry.shell),
+                Arc::clone(&entry.initialized),
+                Arc::clone(&entry.busy),
+            );
         }
 
         let shell = Arc::new(Shell::new(Some(ShellOptions {
@@ -91,16 +123,18 @@ impl ShellPool {
             ..ShellOptions::default()
         })));
         let initialized = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(Mutex::new(()));
         guard.insert(
             key,
             PooledShell {
                 shell: Arc::clone(&shell),
                 initialized: Arc::clone(&initialized),
+                busy: Arc::clone(&busy),
                 last_used: Instant::now(),
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
             },
         );
-        (shell, initialized)
+        (shell, initialized, busy)
     }
 
     pub async fn list_sessions(&self) -> Vec<ActiveShellInfo> {
@@ -243,6 +277,11 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
         .unwrap_or("run")
         .trim()
         .to_ascii_lowercase();
+    let explicit_session = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     let session_id = input
         .session_id
         .as_deref()
@@ -334,7 +373,109 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
         None
     };
 
-    let (shell, initialized) = pool.get_or_create(&root, &session_id).await;
+    let (shell, initialized, busy) = pool.get_or_create(&root, &session_id).await;
+    let timeout_ms = u32::try_from(default_timeout_sec * 1000).unwrap_or(u32::MAX);
+
+    let busy_guard = match Arc::clone(&busy).try_lock_owned() {
+        Ok(guard) => guard,
+        Err(_) if !explicit_session => {
+            let ephemeral_cwd = match input.cwd {
+                Some(ref rel) => resolve_cwd_in_root(&root, rel)?.display().to_string(),
+                None => root.display().to_string(),
+            };
+            let (tx, rx) = flume::unbounded::<String>();
+            let drain_task = tokio::spawn(async move { drain_chunks(rx).await });
+            let mut cancel_token = CancelToken::new(Some(timeout_ms));
+            let mut abort_guard = CancelOnDrop::new(cancel_token.emplace_abort_token());
+            let exec_cwd = ephemeral_cwd.clone();
+            let exec_cmd = command.clone();
+            let exec_env = input.env;
+            let exec_task = tokio::spawn(async move {
+                execute_shell(
+                    ShellExecuteOptions {
+                        command: exec_cmd,
+                        cwd: Some(exec_cwd),
+                        env: exec_env,
+                        timeout_ms: Some(timeout_ms),
+                        minimizer: minimize.then(|| MinimizerOptions {
+                            enabled: Some(true),
+                            ..MinimizerOptions::default()
+                        }),
+                        filesystem: Fs::native(),
+                        ..ShellExecuteOptions::default()
+                    },
+                    Some(tx),
+                    cancel_token,
+                )
+                .await
+            });
+            let exec_res = exec_task
+                .await
+                .map_err(|e| anyhow::anyhow!("ephemeral shell task failed: {e}"))??;
+            abort_guard.disarm();
+
+            let raw_output = drain_task.await.unwrap_or_default();
+            let (chosen_text, minimized_filter, input_bytes) = if minimize
+                && let Some(ref m) = exec_res.minimized
+            {
+                (
+                    m.text.clone(),
+                    Some(m.filter.clone()),
+                    m.input_bytes as usize,
+                )
+            } else {
+                let len = raw_output.len();
+                (raw_output, None, len)
+            };
+
+            let budgeted = truncate_or_spill(&chosen_text, max_bytes, "shell-ephemeral");
+            let changed_files = if let Some(before) = before_git {
+                snapshot_git_status(&root)
+                    .await
+                    .map(|after| diff_git_status(&before, &after))
+            } else {
+                None
+            };
+
+            let mut note = String::from(
+                "default session was busy; executed in an isolated ephemeral shell to avoid blocking",
+            );
+            if exec_res.timed_out && requested_timeout_sec > MAX_MCP_SHELL_TIMEOUT_SEC {
+                note.push_str(
+                    "; timeout capped at 150s to stay within MCP 180s RPC deadline; use native run_command for longer jobs",
+                );
+            }
+            let mut payload = json!({
+                "session_id": "ephemeral",
+                "exit_code": exec_res.exit_code,
+                "timed_out": exec_res.timed_out,
+                "cancelled": false,
+                "working_dir": ephemeral_cwd,
+                "moved_cwd": false,
+                "minimized_filter": minimized_filter,
+                "input_bytes": input_bytes,
+                "output_bytes": budgeted.text.len(),
+                "truncated": budgeted.truncated,
+                "output": budgeted.text,
+                "note": note,
+            });
+            if let Some(spill) = budgeted.spill_path {
+                payload["spill_path"] = json!(spill);
+            }
+            if let Some(changed) = changed_files {
+                payload["changed_files"] = json!(changed);
+            }
+            return Ok(payload);
+        }
+        Err(_) => match tokio::time::timeout(EXPLICIT_BUSY_WAIT, Arc::clone(&busy).lock_owned()).await
+        {
+            Ok(guard) => guard,
+            Err(_) => bail!(
+                "shell session '{session_id}' is busy running another command; pass a distinct `session_id` or retry shortly"
+            ),
+        },
+    };
+
     let first_run = !initialized.swap(true, Ordering::SeqCst);
     let effective_cwd = match input.cwd {
         Some(ref rel) => Some(resolve_cwd_in_root(&root, rel)?.display().to_string()),
@@ -342,23 +483,31 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
         None => None,
     };
 
-    let timeout_ms = u32::try_from(default_timeout_sec * 1000).unwrap_or(u32::MAX);
     let (tx, rx) = flume::unbounded::<String>();
     let drain_task = tokio::spawn(async move { drain_chunks(rx).await });
 
-    let run_res = shell
-        .run(
-            ShellRunOptions {
-                command: command.clone(),
-                cwd: effective_cwd,
-                env: input.env,
-                timeout_ms: Some(timeout_ms),
-                ..ShellRunOptions::default()
-            },
-            Some(tx),
-            CancelToken::new(Some(timeout_ms)),
-        )
-        .await?;
+    let mut cancel_token = CancelToken::new(Some(timeout_ms));
+    let mut abort_guard = CancelOnDrop::new(cancel_token.emplace_abort_token());
+    let run_task = tokio::spawn(async move {
+        let _busy_guard = busy_guard;
+        shell
+            .run(
+                ShellRunOptions {
+                    command,
+                    cwd: effective_cwd,
+                    env: input.env,
+                    timeout_ms: Some(timeout_ms),
+                    ..ShellRunOptions::default()
+                },
+                Some(tx),
+                cancel_token,
+            )
+            .await
+    });
+    let run_res = run_task
+        .await
+        .map_err(|e| anyhow::anyhow!("shell task failed: {e}"))??;
+    abort_guard.disarm();
 
     let raw_output = drain_task.await.unwrap_or_default();
     let (chosen_text, minimized_filter, input_bytes) = if minimize
@@ -469,23 +618,33 @@ async fn run_batch(
             let (tx, rx) = flume::unbounded::<String>();
             let drain_task = tokio::spawn(async move { drain_chunks(rx).await });
 
-            let exec_res = execute_shell(
-                ShellExecuteOptions {
-                    command: item.command.clone(),
-                    cwd: Some(cwd),
-                    env,
-                    timeout_ms: Some(timeout_ms),
-                    minimizer: minimize.then(|| MinimizerOptions {
-                        enabled: Some(true),
-                        ..MinimizerOptions::default()
-                    }),
-                    filesystem: Fs::native(),
-                    ..ShellExecuteOptions::default()
-                },
-                Some(tx),
-                CancelToken::new(Some(timeout_ms)),
-            )
-            .await;
+            let mut cancel_token = CancelToken::new(Some(timeout_ms));
+            let mut abort_guard = CancelOnDrop::new(cancel_token.emplace_abort_token());
+            let exec_cmd = item.command.clone();
+            let exec_task = tokio::spawn(async move {
+                execute_shell(
+                    ShellExecuteOptions {
+                        command: exec_cmd,
+                        cwd: Some(cwd),
+                        env,
+                        timeout_ms: Some(timeout_ms),
+                        minimizer: minimize.then(|| MinimizerOptions {
+                            enabled: Some(true),
+                            ..MinimizerOptions::default()
+                        }),
+                        filesystem: Fs::native(),
+                        ..ShellExecuteOptions::default()
+                    },
+                    Some(tx),
+                    cancel_token,
+                )
+                .await
+            });
+            let exec_res = match exec_task.await {
+                Ok(res) => res,
+                Err(e) => Err(anyhow::anyhow!("batch shell task failed: {e}")),
+            };
+            abort_guard.disarm();
 
             let raw_output = drain_task.await.unwrap_or_default();
             match exec_res {
@@ -948,6 +1107,181 @@ mod tests {
         }))?;
         assert_eq!(item.name.as_deref(), Some("check"));
         assert_eq!(item.command, "echo ok");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drop_cancels_inflight_shell_run_and_releases_session() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pool = Arc::new(ShellPool::new());
+        let root = tmp.path().to_path_buf();
+
+        let p1 = Arc::clone(&pool);
+        let r1 = root.clone();
+        let slow = tokio::spawn(async move {
+            execute(
+                &p1,
+                ShellInput {
+                    action: None,
+                    root: r1,
+                    command: Some("sleep 30".into()),
+                    commands: None,
+                    session_id: Some("cancel_test".into()),
+                    cwd: None,
+                    env: None,
+                    timeout_sec: Some(30),
+                    minimize: Some(false),
+                    max_bytes: None,
+                    allow_destructive: None,
+                    track_changes: None,
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        slow.abort();
+        let _ = slow.await;
+
+        let res = execute(
+            &pool,
+            ShellInput {
+                action: None,
+                root,
+                command: Some("echo recovered".into()),
+                commands: None,
+                session_id: Some("cancel_test".into()),
+                cwd: None,
+                env: None,
+                timeout_sec: Some(5),
+                minimize: Some(false),
+                max_bytes: None,
+                allow_destructive: None,
+                track_changes: None,
+            },
+        )
+        .await?;
+        assert_eq!(res["exit_code"], 0);
+        assert!(res["output"].as_str().unwrap_or("").contains("recovered"));
+        pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_default_session_uses_ephemeral_shell() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pool = Arc::new(ShellPool::new());
+        let root = tmp.path().to_path_buf();
+
+        let p1 = Arc::clone(&pool);
+        let r1 = root.clone();
+        let holder = tokio::spawn(async move {
+            execute(
+                &p1,
+                ShellInput {
+                    action: None,
+                    root: r1,
+                    command: Some("sleep 4".into()),
+                    commands: None,
+                    session_id: None,
+                    cwd: None,
+                    env: None,
+                    timeout_sec: Some(10),
+                    minimize: Some(false),
+                    max_bytes: None,
+                    allow_destructive: None,
+                    track_changes: None,
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        let res = execute(
+            &pool,
+            ShellInput {
+                action: None,
+                root,
+                command: Some("echo fast".into()),
+                commands: None,
+                session_id: None,
+                cwd: None,
+                env: None,
+                timeout_sec: Some(5),
+                minimize: Some(false),
+                max_bytes: None,
+                allow_destructive: None,
+                track_changes: None,
+            },
+        )
+        .await?;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(res["exit_code"], 0);
+        assert_eq!(res["session_id"], "ephemeral");
+        assert!(res["output"].as_str().unwrap_or("").contains("fast"));
+
+        holder.abort();
+        let _ = holder.await;
+        pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_explicit_session_fails_fast() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pool = Arc::new(ShellPool::new());
+        let root = tmp.path().to_path_buf();
+
+        let p1 = Arc::clone(&pool);
+        let r1 = root.clone();
+        let holder = tokio::spawn(async move {
+            execute(
+                &p1,
+                ShellInput {
+                    action: None,
+                    root: r1,
+                    command: Some("sleep 8".into()),
+                    commands: None,
+                    session_id: Some("worker".into()),
+                    cwd: None,
+                    env: None,
+                    timeout_sec: Some(15),
+                    minimize: Some(false),
+                    max_bytes: None,
+                    allow_destructive: None,
+                    track_changes: None,
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let err = execute(
+            &pool,
+            ShellInput {
+                action: None,
+                root,
+                command: Some("echo blocked".into()),
+                commands: None,
+                session_id: Some("worker".into()),
+                cwd: None,
+                env: None,
+                timeout_sec: Some(10),
+                minimize: Some(false),
+                max_bytes: None,
+                allow_destructive: None,
+                track_changes: None,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("is busy"), "{err}");
+
+        holder.abort();
+        let _ = holder.await;
+        pool.shutdown_all().await;
         Ok(())
     }
 }
