@@ -153,8 +153,7 @@ pub fn execute(
         .file
         .as_ref()
         .context("`file` is required unless `ledger_action` is set")?;
-    let abs = resolve_file_in_root(&root, rel_file)?;
-    let display = display_relative(&root, &abs);
+    let (abs, display) = resolve_readable_file(&root, rel_file)?;
 
     let ext = abs
         .extension()
@@ -218,6 +217,47 @@ pub fn execute(
 
     // 6. Default text/code file with multi-range selector + hashline + ReadLedger
     read_text_file(&abs, &display, &input, ledger, edit_store)
+}
+
+fn resolve_readable_file(root: &Path, input: &Path) -> Result<(PathBuf, String)> {
+    let spills = crate::output_budget::spills_dir();
+    resolve_readable_file_with_spills_dir(root, input, spills.as_deref())
+}
+
+fn resolve_readable_file_with_spills_dir(
+    root: &Path,
+    input: &Path,
+    spills_dir: Option<&Path>,
+) -> Result<(PathBuf, String)> {
+    match resolve_file_in_root(root, input) {
+        Ok(abs) => {
+            let display = display_relative(root, &abs);
+            Ok((abs, display))
+        }
+        Err(primary_err) => {
+            if let Some(spills) = spills_dir
+                && let Ok(canon_spills) = crate::path_guard::canonicalize_clean(spills)
+            {
+                let joined = if input.is_absolute() {
+                    input.to_path_buf()
+                } else {
+                    root.join(input)
+                };
+                if let Ok(canon_file) = crate::path_guard::canonicalize_clean(&joined)
+                    && canon_file.starts_with(&canon_spills)
+                    && canon_file.is_file()
+                    && canon_file
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                {
+                    let display = canon_file.display().to_string();
+                    return Ok((canon_file, display));
+                }
+            }
+            Err(primary_err)
+        }
+    }
 }
 
 fn read_text_file(
@@ -1810,5 +1850,39 @@ mod tests {
         assert!(!eval_err.contains("Exn("), "{eval_err}");
         assert!(!eval_err.contains("TStr("), "{eval_err}");
         assert!(eval_err.contains("Cannot iterate over null"), "{eval_err}");
+    }
+
+    #[test]
+    fn allows_reading_own_spill_log_but_blocks_other_outside_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("repo");
+        let spills = tmp.path().join("spills");
+        let outside = tmp.path().join("secret");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&spills)?;
+        fs::create_dir_all(&outside)?;
+        let root = root.canonicalize()?;
+
+        let spill_log = spills.join("1798325477383-shell.log");
+        fs::write(&spill_log, "line 1\nline 2\n")?;
+        let outside_txt = outside.join("notes.log");
+        fs::write(&outside_txt, "private\n")?;
+
+        let (resolved, _) =
+            resolve_readable_file_with_spills_dir(&root, &spill_log, Some(&spills))?;
+        assert_eq!(resolved, spill_log.canonicalize()?);
+
+        // Relative traversal to the spill dir also resolves cleanly.
+        let rel_spill = PathBuf::from("../spills/1798325477383-shell.log");
+        let (resolved_rel, _) =
+            resolve_readable_file_with_spills_dir(&root, &rel_spill, Some(&spills))?;
+        assert_eq!(resolved_rel, spill_log.canonicalize()?);
+
+        // Arbitrary outside `.log` files remain strictly blocked.
+        let err = resolve_readable_file_with_spills_dir(&root, &outside_txt, Some(&spills))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("escapes project root"), "{err}");
+        Ok(())
     }
 }

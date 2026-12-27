@@ -7,7 +7,6 @@
 //! startup is never blocked.
 
 use std::{
-    collections::BTreeMap,
     env, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -22,11 +21,13 @@ use tokio::{process::Command, time::timeout};
 use crate::{memory, output_budget::slice_utf8, read_ledger::short_blake3, repo_index};
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
-const STDIN_TIMEOUT_MS: u64 = 1_500;
-const GIT_TIMEOUT_MS: u64 = 800;
+const STDIN_TIMEOUT_MS: u64 = 500;
+const GIT_TIMEOUT_MS: u64 = 600;
+const SESSION_START_DEADLINE_MS: u64 = 3_500;
+const PRE_INVOCATION_DEADLINE_MS: u64 = 1_800;
 const MAX_SNAPSHOT_BYTES: usize = 2_400;
 const MAX_PRE_INVOCATION_BYTES: usize = 700;
-const MAX_PRE_INVOCATION_SEEN_ENTRIES: usize = 64;
+const MAX_PRE_INVOCATION_SEEN_ENTRIES: usize = 512;
 const NESTED_AGENTS_TIMEOUT_MS: u64 = 200;
 const ANTIGRAVITY_RULE_MAX_BYTES: u64 = 24_000;
 
@@ -113,10 +114,15 @@ const HARDENED_GIT_ARGS: &[&str] = &[
 ];
 
 /// Entry point invoked by `omp-toolkit session-start`.
-/// Always returns a valid Antigravity hook JSON object (`{}` on empty/error).
+/// Always returns a valid Antigravity hook JSON object (`{}` on empty/error/timeout).
 pub async fn run_hook(cli_root: Option<PathBuf>) -> Value {
     let raw = read_stdin_bounded(Duration::from_millis(STDIN_TIMEOUT_MS));
-    build_hook_response_from_json(&raw, cli_root.as_deref()).await
+    timeout(
+        Duration::from_millis(SESSION_START_DEADLINE_MS),
+        build_hook_response_from_json(&raw, cli_root.as_deref()),
+    )
+    .await
+    .unwrap_or_else(|_| json!({}))
 }
 
 /// Entry point invoked by `omp-toolkit pre-invocation`.
@@ -124,7 +130,16 @@ pub async fn run_hook(cli_root: Option<PathBuf>) -> Value {
 /// `(conversationId, lastUserInput)` so tool loops within a turn never repeat or bust cache.
 pub async fn run_pre_invocation_hook(cli_root: Option<PathBuf>) -> Value {
     let raw = read_stdin_bounded(Duration::from_millis(STDIN_TIMEOUT_MS));
-    build_pre_invocation_response_from_json(&raw, cli_root.as_deref())
+    timeout(
+        Duration::from_millis(PRE_INVOCATION_DEADLINE_MS),
+        tokio::task::spawn_blocking(move || {
+            build_pre_invocation_response_from_json(&raw, cli_root.as_deref())
+        }),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_else(|| json!({}))
 }
 
 /// Pure testable entry point for `PreInvocation` from raw stdin JSON + optional `--root` fallback.
@@ -201,11 +216,11 @@ pub fn build_pre_invocation_response_from_json(raw_stdin: &str, cli_root: Option
     })
 }
 
-fn pre_invocation_state_path() -> Option<PathBuf> {
+fn pre_invocation_seen_dir() -> Option<PathBuf> {
     if let Ok(custom) = env::var("OMP_HOOK_STATE_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("pre_invocation_seen.json"));
+            return Some(PathBuf::from(trimmed).join("pre_invocation_seen"));
         }
     }
     #[cfg(target_os = "windows")]
@@ -216,46 +231,59 @@ fn pre_invocation_state_path() -> Option<PathBuf> {
     let base = env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    base.map(|dir| dir.join("omp-toolkit").join("pre_invocation_seen.json"))
+    base.map(|dir| dir.join("omp-toolkit").join("pre_invocation_seen"))
 }
 
-/// Returns `true` if `(conv_id, prompt_hash)` was already processed; otherwise records it.
+/// Lock-free sharded per-conversation dedup: returns `true` if `(conv_id, prompt_hash)`
+/// was already processed, otherwise atomically records it without racing other conversations.
 fn already_seen_prompt(conv_id: &str, prompt_hash: &str) -> bool {
-    let Some(path) = pre_invocation_state_path() else {
+    let Some(dir) = pre_invocation_seen_dir() else {
         return false;
     };
-    let mut entries: BTreeMap<String, (String, u64)> = fs::read_to_string(&path)
+    let key = short_blake3(conv_id.as_bytes());
+    let marker = dir.join(format!("{key}.txt"));
+    if fs::read_to_string(&marker)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-
-    if entries
-        .get(conv_id)
-        .is_some_and(|(hash, _)| hash == prompt_hash)
+        .is_some_and(|existing| existing.trim() == prompt_hash)
     {
         return true;
     }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    entries.insert(conv_id.to_owned(), (prompt_hash.to_owned(), now));
-    if entries.len() > MAX_PRE_INVOCATION_SEEN_ENTRIES {
-        let mut by_age: Vec<(String, u64)> = entries.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
-        by_age.sort_by_key(|(_, ts)| *ts);
-        let remove_n = entries.len() - MAX_PRE_INVOCATION_SEEN_ENTRIES;
-        for (k, _) in by_age.into_iter().take(remove_n) {
-            entries.remove(&k);
-        }
+    let _ = fs::create_dir_all(&dir);
+    let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, prompt_hash).is_ok() && fs::rename(&tmp, &marker).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(serialized) = serde_json::to_string(&entries) {
-        let _ = fs::write(&path, serialized);
+
+    if std::process::id().is_multiple_of(32) {
+        prune_pre_invocation_seen_dir(&dir);
     }
     false
+}
+
+fn prune_pre_invocation_seen_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("txt") {
+                return None;
+            }
+            let modified = e.metadata().ok()?.modified().ok().unwrap_or(UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= MAX_PRE_INVOCATION_SEEN_ENTRIES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let remove_n = files.len() - MAX_PRE_INVOCATION_SEEN_ENTRIES;
+    for (_, path) in files.into_iter().take(remove_n) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Pure testable entry point from raw stdin JSON + optional CLI `--root` fallback.
@@ -1036,6 +1064,20 @@ mod tests {
         assert!(r3["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .is_some_and(|s| s.contains("Billing Tax Invariant")));
+
+        // Distinct conversations are sharded independently without clobbering each other.
+        let p_other = json!({
+            "conversationId": "conv-2",
+            "workspacePaths": [ws],
+            "lastUserInput": "Check billing tax rounding logic"
+        })
+        .to_string();
+        assert!(build_pre_invocation_response_from_json(&p_other, None)["injectSteps"][0]
+            ["systemMessage"]["systemMessage"]
+            .as_str()
+            .is_some_and(|s| s.contains("Billing Tax Invariant")));
+        assert_eq!(build_pre_invocation_response_from_json(&p3, None), json!({}));
+        assert_eq!(build_pre_invocation_response_from_json(&p_other, None), json!({}));
 
         unsafe {
             env::remove_var("OMP_MEMORY_DB");

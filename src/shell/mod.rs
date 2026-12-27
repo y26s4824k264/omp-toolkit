@@ -238,6 +238,8 @@ pub struct BatchShellItem {
     pub cwd: Option<PathBuf>,
     /// Timeout seconds (1..=150).
     pub timeout_sec: Option<u64>,
+    /// Optional per-command inline byte cap (250..=32000).
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -440,10 +442,16 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
             let mut note = String::from(
                 "default session was busy; executed in an isolated ephemeral shell to avoid blocking",
             );
-            if exec_res.timed_out && requested_timeout_sec > MAX_MCP_SHELL_TIMEOUT_SEC {
-                note.push_str(
-                    "; timeout capped at 150s to stay within MCP 180s RPC deadline; use native run_command for longer jobs",
-                );
+            if exec_res.timed_out {
+                if requested_timeout_sec > MAX_MCP_SHELL_TIMEOUT_SEC {
+                    note.push_str(
+                        "; timeout capped at 150s to stay within MCP 180s RPC deadline; use native run_command for longer jobs",
+                    );
+                } else if budgeted.text.is_empty() {
+                    note.push_str(&format!(
+                        "; command timed out after {default_timeout_sec}s with no flushed output (process may buffer stdout/stderr or need more time; raise timeout_sec up to 150 or use native run_command for >150s jobs)"
+                    ));
+                }
             }
             let mut payload = json!({
                 "session_id": "ephemeral",
@@ -482,6 +490,9 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
         None if first_run => Some(root.display().to_string()),
         None => None,
     };
+    let fallback_wd = effective_cwd
+        .clone()
+        .unwrap_or_else(|| root.display().to_string());
 
     let (tx, rx) = flume::unbounded::<String>();
     let drain_task = tokio::spawn(async move { drain_chunks(rx).await });
@@ -532,12 +543,15 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
         None
     };
 
+    let working_dir = run_res
+        .working_dir
+        .or_else(|| run_res.timed_out.then_some(fallback_wd));
     let mut payload = json!({
         "session_id": session_id,
         "exit_code": run_res.exit_code,
         "timed_out": run_res.timed_out,
         "cancelled": run_res.cancelled,
-        "working_dir": run_res.working_dir,
+        "working_dir": working_dir,
         "moved_cwd": run_res.moved_cwd,
         "minimized_filter": minimized_filter,
         "input_bytes": input_bytes,
@@ -551,10 +565,16 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
     if let Some(changed) = changed_files {
         payload["changed_files"] = json!(changed);
     }
-    if run_res.timed_out && requested_timeout_sec > MAX_MCP_SHELL_TIMEOUT_SEC {
-        payload["note"] = json!(
-            "timeout capped at 150s to stay within MCP 180s RPC deadline; use native run_command for longer jobs"
-        );
+    if run_res.timed_out {
+        if requested_timeout_sec > MAX_MCP_SHELL_TIMEOUT_SEC {
+            payload["note"] = json!(
+                "timeout capped at 150s to stay within MCP 180s RPC deadline; use native run_command for longer jobs"
+            );
+        } else if budgeted.text.is_empty() {
+            payload["note"] = json!(format!(
+                "command timed out after {default_timeout_sec}s with no flushed output (process may buffer stdout/stderr or need more time; raise timeout_sec up to 150 or use native run_command for >150s jobs)"
+            ));
+        }
     }
     Ok(payload)
 }
@@ -661,7 +681,11 @@ async fn run_batch(
                         let len = raw_output.len();
                         (raw_output, None, len)
                     };
-                    let budgeted = truncate_or_spill(&chosen, per_item_budget, &label);
+                    let item_budget = item
+                        .max_bytes
+                        .map(|b| b.clamp(250, 32_000))
+                        .unwrap_or(per_item_budget);
+                    let budgeted = truncate_or_spill(&chosen, item_budget, &label);
                     let mut entry = json!({
                         "name": label,
                         "command": item.command,
@@ -1074,12 +1098,14 @@ mod tests {
                         command: "echo alpha".into(),
                         cwd: None,
                         timeout_sec: None,
+                        max_bytes: None,
                     },
                     BatchShellItem {
                         name: Some("second".into()),
                         command: "echo beta".into(),
                         cwd: None,
                         timeout_sec: None,
+                        max_bytes: Some(1000),
                     },
                 ]),
                 session_id: None,
@@ -1103,10 +1129,12 @@ mod tests {
     fn batch_shell_item_accepts_common_aliases() -> Result<()> {
         let item: BatchShellItem = serde_json::from_value(json!({
             "label": "check",
-            "cmd": "echo ok"
+            "cmd": "echo ok",
+            "max_bytes": 4096
         }))?;
         assert_eq!(item.name.as_deref(), Some("check"));
         assert_eq!(item.command, "echo ok");
+        assert_eq!(item.max_bytes, Some(4096));
         Ok(())
     }
 
@@ -1281,6 +1309,40 @@ mod tests {
 
         holder.abort();
         let _ = holder.await;
+        pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persistent_timeout_populates_working_dir_and_helpful_note() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pool = ShellPool::new();
+        let res = execute(
+            &pool,
+            ShellInput {
+                action: None,
+                root: tmp.path().to_path_buf(),
+                command: Some("sleep 5".into()),
+                commands: None,
+                session_id: Some("timeout_note".into()),
+                cwd: None,
+                env: None,
+                timeout_sec: Some(1),
+                minimize: Some(false),
+                max_bytes: None,
+                allow_destructive: None,
+                track_changes: None,
+            },
+        )
+        .await?;
+        assert_eq!(res["timed_out"], true);
+        assert!(res["working_dir"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            res["note"]
+                .as_str()
+                .is_some_and(|s| s.contains("timed out after 1s")),
+            "unexpected note: {res}"
+        );
         pool.shutdown_all().await;
         Ok(())
     }

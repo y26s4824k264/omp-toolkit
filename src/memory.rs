@@ -818,7 +818,7 @@ pub fn recall_for_prompt(workspace_dir: &Path, query: &str, limit: usize) -> Vec
 
     let now = now_epoch_secs();
     let q_lower = trimmed.to_ascii_lowercase();
-    let mut scored: Vec<(f64, i64, MemoryBrief)> = Vec::new();
+    let mut scored: Vec<(f64, i64, String, String, String, String)> = Vec::new();
 
     for row in rows.flatten() {
         let (
@@ -884,29 +884,7 @@ pub fn recall_for_prompt(workspace_dir: &Path, query: &str, limit: usize) -> Vec
         let score =
             bm25_pos * (0.5 + importance) * (0.6 + 0.4 * recency) * title_boost * overlap_boost;
 
-        let hashes: BTreeMap<String, String> =
-            serde_json::from_str(&hashes_json).unwrap_or_default();
-        let (stale_files, missing_files) = check_file_staleness(Some(&canonical), &hashes);
-        let stale = !stale_files.is_empty() || !missing_files.is_empty();
-        let first_line = content.lines().next().unwrap_or("").trim();
-        let snippet = if first_line.len() <= 140 {
-            first_line.to_owned()
-        } else {
-            let cut = first_line.floor_char_boundary(137);
-            format!("{}...", &first_line[..cut])
-        };
-
-        scored.push((
-            score,
-            id,
-            MemoryBrief {
-                id,
-                kind,
-                title,
-                snippet,
-                stale,
-            },
-        ));
+        scored.push((score, id, kind, title, content, hashes_json));
     }
 
     scored.sort_by(|a, b| {
@@ -914,7 +892,30 @@ pub fn recall_for_prompt(workspace_dir: &Path, query: &str, limit: usize) -> Vec
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.cmp(&a.1))
     });
-    scored.into_iter().take(limit).map(|(_, _, b)| b).collect()
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, id, kind, title, content, hashes_json)| {
+            let hashes: BTreeMap<String, String> =
+                serde_json::from_str(&hashes_json).unwrap_or_default();
+            let (stale_files, missing_files) = check_file_staleness(Some(&canonical), &hashes);
+            let stale = !stale_files.is_empty() || !missing_files.is_empty();
+            let first_line = content.lines().next().unwrap_or("").trim();
+            let snippet = if first_line.len() <= 140 {
+                first_line.to_owned()
+            } else {
+                let cut = first_line.floor_char_boundary(137);
+                format!("{}...", &first_line[..cut])
+            };
+            MemoryBrief {
+                id,
+                kind,
+                title,
+                snippet,
+                stale,
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -139,6 +139,8 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
             );
             let batch_deadline =
                 Instant::now() + timeout.clamp(Duration::from_secs(5), Duration::from_secs(120));
+            let per_file_cap =
+                (MAX_DIAGNOSTICS_BATCH_TOTAL / targets.len().max(1)).clamp(5, MAX_DIAGNOSTICS_PER_FILE);
             let mut reports = Vec::with_capacity(targets.len());
             for abs in targets {
                 let display = display_relative(&root, &abs);
@@ -218,7 +220,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                 }
                 let indexing_in_progress = !indexing_servers.is_empty();
                 let (capped_diags, total_count, error_count, warning_count) =
-                    prioritize_and_cap_diagnostics(all_diags, MAX_DIAGNOSTICS_PER_FILE);
+                    prioritize_and_cap_diagnostics(all_diags, per_file_cap);
                 let mut report = json!({
                     "file": display,
                     "servers": servers_used,
@@ -230,12 +232,12 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                 if warning_count > 0 {
                     report["warning_count"] = json!(warning_count);
                 }
-                if total_count > MAX_DIAGNOSTICS_PER_FILE {
-                    let omitted = total_count - MAX_DIAGNOSTICS_PER_FILE;
+                if total_count > per_file_cap {
+                    let omitted = total_count - per_file_cap;
                     report["total_diagnostics"] = json!(total_count);
                     report["omitted_count"] = json!(omitted);
                     report["truncation_note"] = json!(format!(
-                        "Showing top {MAX_DIAGNOSTICS_PER_FILE} diagnostics (errors prioritized; {omitted} lower-priority items omitted)."
+                        "Showing top {per_file_cap} diagnostics (errors prioritized; {omitted} lower-priority items omitted)."
                     ));
                 }
                 if indexing_in_progress {
@@ -989,7 +991,8 @@ pub async fn collect_post_edit_diagnostics(
     None
 }
 
-const MAX_DIAGNOSTICS_PER_FILE: usize = 50;
+const MAX_DIAGNOSTICS_PER_FILE: usize = 25;
+const MAX_DIAGNOSTICS_BATCH_TOTAL: usize = 40;
 
 fn diagnostic_severity_rank(item: &Value) -> u8 {
     match item.get("severity").and_then(Value::as_str) {

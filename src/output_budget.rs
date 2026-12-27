@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 /// Default inline UTF-8 byte ceiling (safely under ~10 KB host spill thresholds).
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 8_500;
 const MAX_SPILL_FILE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SPILL_FILES: usize = 30;
+const MAX_SPILL_FILES: usize = 300;
+const MAX_SPILL_FILES_HARD_CAP: usize = 1_000;
+const MIN_SPILL_PROTECT_SECS: u64 = 120;
 
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -276,6 +278,20 @@ fn write_spill_file(text: &str, label: &str) -> Option<PathBuf> {
 }
 
 fn rotate_spills(dir: &Path) {
+    rotate_spills_with_limits(
+        dir,
+        MAX_SPILL_FILES,
+        MAX_SPILL_FILES_HARD_CAP,
+        Duration::from_secs(MIN_SPILL_PROTECT_SECS),
+    );
+}
+
+fn rotate_spills_with_limits(
+    dir: &Path,
+    soft_cap: usize,
+    hard_cap: usize,
+    protect_window: Duration,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -290,13 +306,24 @@ fn rotate_spills(dir: &Path) {
             Some((modified, path))
         })
         .collect();
-    if files.len() <= MAX_SPILL_FILES {
+    if files.len() <= soft_cap {
         return;
     }
     files.sort_by_key(|(modified, _)| *modified);
-    let excess = files.len() - MAX_SPILL_FILES;
-    for (_, path) in files.into_iter().take(excess) {
-        let _ = fs::remove_file(path);
+    let now = SystemTime::now();
+    let mut remaining = files.len();
+    for (modified, path) in files {
+        if remaining <= soft_cap {
+            break;
+        }
+        let is_recent = now
+            .duration_since(modified)
+            .map(|age| age < protect_window)
+            .unwrap_or(true);
+        if remaining > hard_cap || !is_recent {
+            let _ = fs::remove_file(path);
+            remaining -= 1;
+        }
     }
 }
 
@@ -362,5 +389,22 @@ mod tests {
         if let Some(sp) = parsed_list["spill_path"].as_str() {
             let _ = fs::remove_file(sp);
         }
+    }
+
+    #[test]
+    fn rotate_spills_protects_recent_files_under_burst() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            fs::write(tmp.path().join(format!("burst-{i}.log")), "payload").unwrap();
+        }
+        // Soft cap 3, hard cap 6, protect window 120s: recent files stay up to hard cap 6.
+        rotate_spills_with_limits(tmp.path(), 3, 6, Duration::from_secs(120));
+        let count_after_burst = fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(count_after_burst, 6);
+
+        // With 0s protect window, rotation trims down to soft cap 3.
+        rotate_spills_with_limits(tmp.path(), 3, 6, Duration::ZERO);
+        let count_after_expiry = fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(count_after_expiry, 3);
     }
 }
