@@ -1574,7 +1574,8 @@ fn is_ephemeral_path(dir: &Path, temp_root: &Path, canonical_temp: Option<&Path>
         || s == "/tmp"
         || s.starts_with("/private/tmp/")
         || s == "/private/tmp"
-        || s.contains("/T/agy-plugin-cli-")
+        || s.contains("agy-plugin-cli-")
+        || s.contains("plugin_cli_shims")
         || s.contains("\\Temp\\")
 }
 
@@ -2131,5 +2132,30 @@ sansFontSize = 14\n";
         let after_force: Value = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
         assert_eq!(after_force["version"], env!("CARGO_PKG_VERSION"));
         Ok(())
+    }
+
+    #[test]
+    fn ephemeral_path_filter_strips_antigravity_plugin_cli_shims() {
+        let temp_root = Path::new("/var/folders/xx/T");
+        assert!(is_ephemeral_path(
+            Path::new("/Users/puzzle/.gemini/antigravity/plugin_cli_shims/agy-plugin-cli-1692882757"),
+            temp_root,
+            None,
+        ));
+        assert!(is_ephemeral_path(
+            Path::new("/var/folders/x/T/agy-plugin-cli-123"),
+            temp_root,
+            None,
+        ));
+        assert!(!is_ephemeral_path(
+            Path::new("/Users/puzzle/.local/bin"),
+            temp_root,
+            None,
+        ));
+        assert!(!is_ephemeral_path(
+            Path::new("/opt/homebrew/bin"),
+            temp_root,
+            None,
+        ));
     }
 }
