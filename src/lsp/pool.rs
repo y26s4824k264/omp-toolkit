@@ -227,9 +227,10 @@ impl LspPool {
                 .collect()
         };
         let count = clients.len();
-        for client in clients {
+        futures::future::join_all(clients.into_iter().map(|client| async move {
             client.shutdown().await;
-        }
+        }))
+        .await;
         count
     }
 
@@ -253,9 +254,10 @@ impl LspPool {
                 .collect()
         };
         let count = expired.len();
-        for client in expired {
+        futures::future::join_all(expired.into_iter().map(|client| async move {
             client.shutdown().await;
-        }
+        }))
+        .await;
         count
     }
 
@@ -294,9 +296,10 @@ impl LspPool {
             let mut guard = self.clients.lock().await;
             guard.drain().map(|(_, entry)| entry.client).collect()
         };
-        for client in clients {
+        futures::future::join_all(clients.into_iter().map(|client| async move {
             client.shutdown().await;
-        }
+        }))
+        .await;
     }
 }
 

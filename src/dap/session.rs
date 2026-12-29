@@ -434,9 +434,10 @@ impl DapManager {
             let mut map = self.sessions.lock().await;
             map.drain().map(|(_, s)| s).collect()
         };
-        for session in all {
+        futures::future::join_all(all.into_iter().map(|session| async move {
             session.client.shutdown().await;
-        }
+        }))
+        .await;
     }
 }
 

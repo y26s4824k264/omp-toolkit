@@ -362,6 +362,25 @@ fn write_atomic_if_changed(path: &Path, content: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+/// Returns true when `existing_raw` is valid JSON matching `desired` in every field
+/// except `"version"`. Used to avoid rewriting `plugin.json` during patch-only binary
+/// upgrades, which would otherwise trigger Antigravity's plugin file watcher to kill
+/// active MCP sessions mid-conversation.
+fn manifest_differs_only_in_version(existing_raw: &str, desired: &Value) -> bool {
+    let Ok(Value::Object(mut cur)) = serde_json::from_str::<Value>(existing_raw) else {
+        return false;
+    };
+    let Some(mut want) = desired.as_object().cloned() else {
+        return false;
+    };
+    if !cur.contains_key("version") || !want.contains_key("version") {
+        return false;
+    }
+    cur.remove("version");
+    want.remove("version");
+    cur == want
+}
+
 fn setup_one(client: Client, home: &Path, opts: &SetupOptions) -> Result<ActionReport> {
     let path_env = resolved_path_env(opts);
     let use_env = opts.home.is_none();
@@ -549,7 +568,8 @@ fn setup_antigravity_plugin(
         .join("omp-code-intelligence")
         .join("SKILL.md");
 
-    let manifest = serde_json::to_string_pretty(&build_antigravity_plugin_manifest())? + "\n";
+    let manifest_val = build_antigravity_plugin_manifest();
+    let manifest = serde_json::to_string_pretty(&manifest_val)? + "\n";
     let mcp_entry = build_antigravity_mcp_entry(&opts.binary, path_env);
     let mcp_json = serde_json::to_string_pretty(&json!({
         "mcpServers": { SERVER_KEY: mcp_entry }
@@ -574,17 +594,31 @@ fn setup_antigravity_plugin(
 
     fs::create_dir_all(rules_path.parent().unwrap())?;
     fs::create_dir_all(skill_path.parent().unwrap())?;
-    let mut changed = false;
-    changed |= write_atomic_if_changed(&manifest_path, manifest.as_bytes())?;
-    changed |= write_atomic_if_changed(&mcp_path, mcp_json.as_bytes())?;
-    changed |= write_atomic_if_changed(&hooks_path, hooks_json.as_bytes())?;
-    changed |= write_atomic_if_changed(&rules_path, rules_md.as_bytes())?;
-    changed |= write_atomic_if_changed(&skill_path, skill_md.as_bytes())?;
+    let mut other_changed = false;
+    other_changed |= write_atomic_if_changed(&mcp_path, mcp_json.as_bytes())?;
+    other_changed |= write_atomic_if_changed(&hooks_path, hooks_json.as_bytes())?;
+    other_changed |= write_atomic_if_changed(&rules_path, rules_md.as_bytes())?;
+    other_changed |= write_atomic_if_changed(&skill_path, skill_md.as_bytes())?;
+
+    let skip_version_only_manifest = !other_changed
+        && !opts.force
+        && fs::read_to_string(&manifest_path)
+            .ok()
+            .is_some_and(|raw| manifest_differs_only_in_version(&raw, &manifest_val));
+    let mut changed = other_changed;
+    if !skip_version_only_manifest {
+        changed |= write_atomic_if_changed(&manifest_path, manifest.as_bytes())?;
+    }
 
     let (status, message) = if changed {
         (
             "configured",
             "Installed native Antigravity plugin (toggle anytime in Customizations without restarting).",
+        )
+    } else if skip_version_only_manifest {
+        (
+            "unchanged",
+            "Existing Antigravity plugin bundle already matches this binary (skipped version-only plugin.json rewrite to avoid reloading active MCP sessions; pass --force to update plugin.json).",
         )
     } else {
         (
@@ -2058,6 +2092,44 @@ sansFontSize = 14\n";
         // Snippet printing works for Lingma & WorkBuddy
         let lingma_snippet = render_snippet(Client::Lingma, &opts)?;
         assert!(lingma_snippet.contains("\"mcpServers\""));
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_plugin_skips_version_only_manifest_rewrite_unless_forced() -> Result<()> {
+        let fake_home = tempfile::tempdir()?;
+        let home = fake_home.path();
+        let opts = SetupOptions {
+            binary: sample_binary(),
+            home: Some(home.to_path_buf()),
+            path_env: Some("/usr/local/bin:/usr/bin".into()),
+            dry_run: false,
+            force: false,
+            include_path_env: true,
+        };
+
+        let first = apply_clients(&[Client::Antigravity], &opts)?;
+        assert_eq!(first[0].status, "configured");
+
+        let second = apply_clients(&[Client::Antigravity], &opts)?;
+        assert_eq!(second[0].status, "unchanged");
+
+        // Simulate an older patch version in plugin.json with all other fields identical.
+        let manifest_path = antigravity_plugin_dir(home).join("plugin.json");
+        let mut old_manifest: Value = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+        old_manifest["version"] = json!("0.0.1-old");
+        fs::write(&manifest_path, serde_json::to_string_pretty(&old_manifest)? + "\n")?;
+
+        let upgraded = apply_clients(&[Client::Antigravity], &opts)?;
+        assert_eq!(upgraded[0].status, "unchanged");
+        let after_skip: Value = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+        assert_eq!(after_skip["version"], "0.0.1-old");
+
+        // Passing --force rewrites plugin.json to the current binary version.
+        let forced = apply_clients(&[Client::Antigravity], &SetupOptions { force: true, ..opts })?;
+        assert_eq!(forced[0].status, "configured");
+        let after_force: Value = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+        assert_eq!(after_force["version"], env!("CARGO_PKG_VERSION"));
         Ok(())
     }
 }

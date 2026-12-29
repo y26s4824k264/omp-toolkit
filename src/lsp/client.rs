@@ -663,14 +663,14 @@ impl LspClient {
     pub async fn shutdown(&self) {
         if !self.is_dead() {
             let _ = self
-                .request("shutdown", Value::Null, Duration::from_secs(2))
+                .request("shutdown", Value::Null, Duration::from_millis(600))
                 .await;
             let _ = self.notify("exit", Value::Null).await;
-            sleep(Duration::from_millis(120)).await;
+            sleep(Duration::from_millis(80)).await;
         }
         let mut child = self.child.lock().await;
         let _ = child.start_kill();
-        let _ = timeout(Duration::from_millis(400), child.wait()).await;
+        let _ = timeout(Duration::from_millis(250), child.wait()).await;
     }
 }
 

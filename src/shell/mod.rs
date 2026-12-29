@@ -219,9 +219,10 @@ impl ShellPool {
             let mut guard = self.sessions.lock().await;
             guard.drain().map(|(_, v)| v.shell).collect()
         };
-        for shell in shells {
+        futures::future::join_all(shells.into_iter().map(|shell| async move {
             shell.abort().await;
-        }
+        }))
+        .await;
     }
 }
 

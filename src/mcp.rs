@@ -73,10 +73,12 @@ impl OmpMcpServer {
     }
 
     pub async fn shutdown(&self) {
-        self.eval_pool.shutdown_all().await;
-        self.shell_pool.shutdown_all().await;
-        self.lsp_pool.shutdown_all().await;
-        self.dap_manager.shutdown_all().await;
+        tokio::join!(
+            self.eval_pool.shutdown_all(),
+            self.shell_pool.shutdown_all(),
+            self.lsp_pool.shutdown_all(),
+            self.dap_manager.shutdown_all(),
+        );
     }
 }
 
@@ -293,7 +295,7 @@ pub async fn serve_stdio() -> Result<()> {
     lsp_reaper.abort();
     shell_reaper.abort();
     eval_reaper.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(3), cleanup.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_millis(1200), cleanup.shutdown()).await;
     wait_res?;
     Ok(())
 }

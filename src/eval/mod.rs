@@ -362,9 +362,10 @@ impl EvalPool {
             let mut guard = self.workers.lock().await;
             guard.drain().map(|(_, v)| v).collect()
         };
-        for worker in workers {
+        futures::future::join_all(workers.into_iter().map(|worker| async move {
             worker.lock().await.kill().await;
-        }
+        }))
+        .await;
         *self.bridge.lock().await = None;
     }
 }
