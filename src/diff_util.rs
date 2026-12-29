@@ -138,6 +138,13 @@ fn has_bare_lf(s: &str) -> bool {
 /// Atomically write `content` to `path` via temp file + rename in the same directory,
 /// preserving existing file permissions on Unix.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    write_atomic_with_mode(path, content, None)
+}
+
+/// Atomically write `content` to `path` via temp file + rename in the same directory.
+/// When `unix_mode` is `Some(mode)`, applies that mode to the temp file **before**
+/// `persist(path)` so executable binaries never have a non-executable window.
+pub fn write_atomic_with_mode(path: &Path, content: &[u8], unix_mode: Option<u32>) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("resolve parent of {}", path.display()))?;
@@ -147,13 +154,24 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     temp.write_all(content)
         .with_context(|| format!("write temp content for {}", path.display()))?;
     temp.as_file().sync_all()?;
-    if let Some(perms) = existing_perms {
-        let _ = fs::set_permissions(temp.path(), perms);
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(mode) = unix_mode {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).with_context(
+                || format!("set permissions {mode:#o} on temp file for {}", path.display()),
+            )?;
+        } else if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(temp.path(), perms);
+        } else {
             let _ = fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o644));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = unix_mode;
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(temp.path(), perms);
         }
     }
     temp.persist(path)
@@ -192,4 +210,41 @@ fn quoted_path(side: char, path: &Path) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_with_mode_sets_permissions_before_persist() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin_path = dir.path().join("omp-toolkit");
+
+        write_atomic_with_mode(&bin_path, b"v1-binary", Some(0o755))?;
+        assert_eq!(fs::read(&bin_path)?, b"v1-binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&bin_path)?.permissions().mode() & 0o777, 0o755);
+        }
+
+        // Overwriting an existing non-executable file with Some(0o755) enforces 0o755 atomically.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o644))?;
+        }
+        write_atomic_with_mode(&bin_path, b"v2-binary", Some(0o755))?;
+        assert_eq!(fs::read(&bin_path)?, b"v2-binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&bin_path)?.permissions().mode() & 0o777, 0o755);
+        }
+
+        let entries: Vec<_> = fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(entries.len(), 1, "no leftover temp files should remain");
+        Ok(())
+    }
 }

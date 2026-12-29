@@ -98,9 +98,12 @@ else
     else
         mkdir -p "$bin_dir"
         tmp_bin="$bin_dir/.omp-toolkit.tmp.$$"
+        trap '[[ -n "${tmp_bin:-}" ]] && rm -f "$tmp_bin"' EXIT
         cp "$release_bin" "$tmp_bin"
         chmod 755 "$tmp_bin"
         mv -f "$tmp_bin" "$bin_dir/omp-toolkit"
+        tmp_bin=""
+        trap - EXIT
         installed_bin="$bin_dir/omp-toolkit"
         printf 'Installed binary: %s\n' "$installed_bin"
     fi

@@ -487,6 +487,30 @@ impl LspClient {
         }
     }
 
+    pub(crate) fn analyzer_status_lacks_crate(val: &Value) -> bool {
+        val.as_str()
+            .is_some_and(|s| s.contains("Does not belong to any crate"))
+    }
+
+    /// Query `rust-analyzer/analyzerStatus` for `uri` to detect whether the file does not belong
+    /// to any loaded crate. Returns `false` for non-rust-analyzer servers or on timeout/error.
+    pub async fn lacks_rust_crate(&self, uri: &str, budget: Duration) -> bool {
+        if self.server_name() != "rust-analyzer" || self.is_dead() {
+            return false;
+        }
+        match self
+            .request_once(
+                "rust-analyzer/analyzerStatus",
+                json!({ "textDocument": { "uri": uri } }),
+                budget,
+            )
+            .await
+        {
+            Ok(val) => Self::analyzer_status_lacks_crate(&val),
+            Err(_) => false,
+        }
+    }
+
     /// Fetch diagnostics for `abs_path` using pull (`textDocument/diagnostic`) if supported,
     /// falling back to debounced push (`textDocument/publishDiagnostics`).
     pub async fn diagnostics(&self, abs_path: &Path, wait_budget: Duration) -> Result<Vec<Value>> {

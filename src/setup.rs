@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::diff_util::write_atomic;
+use crate::diff_util::{write_atomic, write_atomic_with_mode};
 
 const SERVER_KEY: &str = "omp";
 const PLUGIN_DIR_NAME: &str = "omp-toolkit";
@@ -350,13 +350,16 @@ pub fn install_binary(source_bin: &Path, dest_dir: &Path, dry_run: bool) -> Resu
     }
     let bytes = fs::read(&canonical_src)
         .with_context(|| format!("read binary {}", canonical_src.display()))?;
-    write_atomic(&canonical_dest, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&canonical_dest, fs::Permissions::from_mode(0o755))?;
-    }
+    write_atomic_with_mode(&canonical_dest, &bytes, Some(0o755))?;
     Ok(canonical_dest)
+}
+
+fn write_atomic_if_changed(path: &Path, content: &[u8]) -> Result<bool> {
+    if fs::read(path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    write_atomic(path, content)?;
+    Ok(true)
 }
 
 fn setup_one(client: Client, home: &Path, opts: &SetupOptions) -> Result<ActionReport> {
@@ -571,19 +574,32 @@ fn setup_antigravity_plugin(
 
     fs::create_dir_all(rules_path.parent().unwrap())?;
     fs::create_dir_all(skill_path.parent().unwrap())?;
-    write_atomic(&manifest_path, manifest.as_bytes())?;
-    write_atomic(&mcp_path, mcp_json.as_bytes())?;
-    write_atomic(&hooks_path, hooks_json.as_bytes())?;
-    write_atomic(&rules_path, rules_md.as_bytes())?;
-    write_atomic(&skill_path, skill_md.as_bytes())?;
+    let mut changed = false;
+    changed |= write_atomic_if_changed(&manifest_path, manifest.as_bytes())?;
+    changed |= write_atomic_if_changed(&mcp_path, mcp_json.as_bytes())?;
+    changed |= write_atomic_if_changed(&hooks_path, hooks_json.as_bytes())?;
+    changed |= write_atomic_if_changed(&rules_path, rules_md.as_bytes())?;
+    changed |= write_atomic_if_changed(&skill_path, skill_md.as_bytes())?;
+
+    let (status, message) = if changed {
+        (
+            "configured",
+            "Installed native Antigravity plugin (toggle anytime in Customizations without restarting).",
+        )
+    } else {
+        (
+            "unchanged",
+            "Existing Antigravity plugin bundle already matches this binary.",
+        )
+    };
 
     Ok(ActionReport {
         client: Client::Antigravity.id().into(),
         display_name: Client::Antigravity.display_name().into(),
         action: "setup".into(),
-        status: "configured".into(),
+        status: status.into(),
         target: dir.display().to_string(),
-        message: "Installed native Antigravity plugin (toggle anytime in Customizations without restarting).".into(),
+        message: message.into(),
     })
 }
 

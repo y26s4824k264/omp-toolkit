@@ -49,7 +49,32 @@ if (-not $Remove) {
         Write-Host "[dry-run] Would install $ReleaseBin -> $InstalledBin"
     } else {
         New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-        Copy-Item -Force $ReleaseBin $InstalledBin
+        $TmpBin = Join-Path $BinDir ".omp-toolkit.tmp.$PID.exe"
+        $OldBin = "$InstalledBin.old"
+        $MovedOld = $false
+        try {
+            Copy-Item -Force $ReleaseBin $TmpBin
+            if (Test-Path $InstalledBin) {
+                Remove-Item -Force $OldBin -ErrorAction SilentlyContinue
+                try {
+                    Move-Item -Force $InstalledBin $OldBin
+                    $MovedOld = $true
+                } catch {
+                    # Fallback if target cannot be staged aside; Move-Item below will attempt direct replacement
+                }
+            }
+            try {
+                Move-Item -Force $TmpBin $InstalledBin
+            } catch {
+                if ($MovedOld -and (Test-Path $OldBin) -and -not (Test-Path $InstalledBin)) {
+                    Move-Item -Force $OldBin $InstalledBin -ErrorAction SilentlyContinue
+                }
+                throw
+            }
+        } finally {
+            Remove-Item -Force $TmpBin -ErrorAction SilentlyContinue
+            Remove-Item -Force $OldBin -ErrorAction SilentlyContinue
+        }
         Write-Host "Installed binary: $InstalledBin"
     }
 

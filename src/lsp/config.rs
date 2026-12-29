@@ -738,18 +738,32 @@ fn is_rustup_proxy(binary: &Path) -> Option<PathBuf> {
         }
     }
 
-    let in_cargo_bin = parent
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-        && parent
-            .parent()
-            .and_then(Path::file_name)
+    let sibling = parent.join(rustup_exe_name());
+    if is_executable(&sibling) {
+        let in_cargo_bin = parent
+            .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(".cargo"));
-    if in_cargo_bin {
-        let sibling = parent.join(rustup_exe_name());
-        if is_executable(&sibling) {
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && parent
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(".cargo"));
+        let same_inode = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                matches!(
+                    (fs::metadata(binary), fs::metadata(&sibling)),
+                    (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if in_cargo_bin || same_inode {
             return Some(sibling);
         }
     }
@@ -764,6 +778,7 @@ fn probe_rustup_which(rustup_bin: &Path, workspace_root: &Path, toolchain: Optio
     }
     cmd.arg("rust-analyzer")
         .current_dir(workspace_root)
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1158,6 +1173,22 @@ mod tests {
             find_rust_analyzer_in_toolchains_dir(&tc_dir),
             Some(expected_stable)
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_rustup_proxy_detects_hardlink_sibling() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let custom_bin = tmp.path().join("custom-cargo-home").join("bin");
+        fs::create_dir_all(&custom_bin)?;
+        let rustup = create_fake_bin(&custom_bin, "rustup")?;
+        let proxy = custom_bin.join("rust-analyzer");
+        fs::hard_link(&rustup, &proxy)?;
+        assert_eq!(is_rustup_proxy(&proxy), Some(rustup));
+
+        let standalone = create_fake_bin(&custom_bin, "other-rust-analyzer")?;
+        assert_eq!(is_rustup_proxy(&standalone), None);
         Ok(())
     }
 }

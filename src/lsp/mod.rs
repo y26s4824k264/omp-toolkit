@@ -391,7 +391,7 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                             }
                             _ => val,
                         };
-                        let payload = json!({
+                        let mut payload = json!({
                             "file": display,
                             "server": srv.def.name,
                             "result": formatted,
@@ -400,6 +400,24 @@ pub async fn execute(pool: &LspPool, input: LspInput) -> Result<Value> {
                             return Ok(payload);
                         }
                         if empty_fallback.is_none() {
+                            if matches!(
+                                action.as_str(),
+                                "references" | "definition" | "implementation" | "type_definition"
+                            ) && !client.active_progress_tokens().await.is_empty()
+                            {
+                                payload["note"] = json!(format!(
+                                    "{} is still indexing; results may be incomplete",
+                                    srv.def.name
+                                ));
+                            } else if srv.def.name == "rust-analyzer"
+                                && client
+                                    .lacks_rust_crate(&doc.uri, timeout.min(Duration::from_secs(2)))
+                                    .await
+                            {
+                                payload["note"] = json!(
+                                    "rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file"
+                                );
+                            }
                             empty_fallback = Some(payload);
                         }
                     }
@@ -1147,5 +1165,16 @@ mod tests {
             assert_eq!(d["severity"], "error");
         }
         assert_eq!(capped[5]["severity"], "warning");
+    }
+
+    #[test]
+    fn analyzer_status_lacks_crate_matches_rust_analyzer_message() {
+        assert!(LspClient::analyzer_status_lacks_crate(&json!(
+            "Health: warning\nFile: foo.rs\nDoes not belong to any crate"
+        )));
+        assert!(!LspClient::analyzer_status_lacks_crate(&json!(
+            "Health: ok\nCrate: omp-toolkit"
+        )));
+        assert!(!LspClient::analyzer_status_lacks_crate(&Value::Null));
     }
 }
