@@ -42,10 +42,24 @@ now_ms() {
   python3 -c 'import time; print(int(time.time() * 1000))'
 }
 
+sanitize_tsv_cell() {
+  local cell
+  cell="$(printf '%s' "$1" | tr '\t\r\n' '   ')"
+  case "$cell" in
+    =*|+*) cell="'${cell}" ;;
+    -*|@*) cell="'${cell}" ;;
+  esac
+  printf '%s' "$cell"
+}
+
 record() {
-  local name="$1" status="$2" dur="$3" detail="$4"
+  local name status dur detail
+  name="$(sanitize_tsv_cell "$1")"
+  status="$(sanitize_tsv_cell "$2")"
+  dur="$(sanitize_tsv_cell "$3")"
+  detail="$(sanitize_tsv_cell "$4")"
   printf "%s\t%s\t%s\t%s\n" "$name" "$status" "$dur" "$detail" >> "$EVIDENCE_TSV"
-  if [ "$status" != "PASS" ]; then
+  if [ "$2" != "PASS" ]; then
     FAILED=1
   fi
 }
@@ -332,7 +346,16 @@ pi_json = json.loads(pi_out)
 pi_msg = pi_json["injectSteps"][0]["systemMessage"]["systemMessage"]
 assert len(pi_msg.encode("utf-8")) <= 700, f"pre-invocation exceeds 700B: {len(pi_msg.encode())}"
 assert "Caller Fresh Note" in pi_msg, pi_msg
-print(f"session-start={len(snap.encode())}B (fresh-first); pre-invocation={len(pi_msg.encode())}B")
+
+pt_in = json.dumps({
+    "conversationId": "verify-conv-1",
+    "workspacePaths": [fixture],
+    "terminationReason": "NO_TOOL_CALL",
+    "continuationActive": False,
+})
+pt_out = subprocess.check_output([bin_path, "post-turn"], input=pt_in, text=True).strip()
+assert pt_out == "{}", f"post-turn must always return {{}}, got: {pt_out}"
+print(f"session-start={len(snap.encode())}B (fresh-first); pre-invocation={len(pi_msg.encode())}B; post-turn={{}}")
 PYEOF
 
 # 6. Multi-client setup --dry-run across all 17 targets (ensuring zero crashes and no plugin_cli_shims leak)

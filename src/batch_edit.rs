@@ -218,6 +218,7 @@ pub async fn execute_with_full_state(
     let mut files_changed = 0usize;
     let mut files_failed = 0usize;
     let mut changed_paths: Vec<PathBuf> = Vec::new();
+    let mut changed_rel_paths: Vec<String> = Vec::new();
     let mut target_rel_paths: Vec<String> = Vec::with_capacity(outcomes.len());
 
     for outcome in outcomes {
@@ -245,6 +246,7 @@ pub async fn execute_with_full_state(
                     }
                     write_atomic(&staged.abs_path, staged.after.as_bytes())?;
                     changed_paths.push(staged.abs_path.clone());
+                    changed_rel_paths.push(staged.display.clone());
                     if let Some(ledger) = ledger {
                         ledger.invalidate_path(&staged.abs_path);
                     }
@@ -321,6 +323,10 @@ pub async fn execute_with_full_state(
         payload["lsp_diagnostics"] = diag;
     }
 
+    if !dry_run && !changed_rel_paths.is_empty() {
+        crate::experience::record_co_edits(&root, &changed_rel_paths);
+    }
+
     attach_memory_hints(&root, &target_rel_paths, &mut payload);
 
     Ok(payload)
@@ -391,6 +397,9 @@ async fn maybe_run_verify(
                 });
                 if let Some(spill) = sh.get("spill_path") {
                     v["spill_path"] = spill.clone();
+                }
+                if let Some(hint) = sh.get("experience_hint") {
+                    v["experience_hint"] = hint.clone();
                 }
                 v
             }
@@ -558,6 +567,7 @@ async fn execute_omp_edit_mode(
     let mut files_failed = 0usize;
     let mut results = Vec::with_capacity(outcome.files.len());
     let mut changed_paths: Vec<PathBuf> = Vec::new();
+    let mut changed_rel_paths: Vec<String> = Vec::new();
     for file in outcome.files {
         let changed = file.op != FileOp::Noop;
         if changed {
@@ -573,6 +583,7 @@ async fn execute_omp_edit_mode(
             .map_or_else(|| file.absolute.clone(), Clone::clone);
         if !dry_run && changed && file.op != FileOp::Delete {
             changed_paths.push(target_loc.clone());
+            changed_rel_paths.push(file.display.clone());
         }
         let new_tag = if file.op == FileOp::Delete {
             None
@@ -649,6 +660,10 @@ async fn execute_omp_edit_mode(
                 .await
     {
         response["lsp_diagnostics"] = diag;
+    }
+
+    if !dry_run && !changed_rel_paths.is_empty() {
+        crate::experience::record_co_edits(root, &changed_rel_paths);
     }
 
     let target_rel_paths: Vec<String> = response["results"]

@@ -141,7 +141,7 @@ pub fn project_bank(canonical_root: &Path) -> String {
     format!("project:{hash}")
 }
 
-fn open_rw() -> Result<(Connection, PathBuf)> {
+pub(crate) fn open_rw() -> Result<(Connection, PathBuf)> {
     let path = memory_db_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -181,12 +181,64 @@ fn open_rw() -> Result<(Connection, PathBuf)> {
              tags,
              split_tokens,
              tokenize = 'unicode61 remove_diacritics 2'
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS experience_signals (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             bank TEXT NOT NULL,
+             signal_kind TEXT NOT NULL,
+             fingerprint TEXT NOT NULL,
+             payload_json TEXT NOT NULL,
+             occurrences INTEGER NOT NULL DEFAULT 1,
+             promoted_memory_id INTEGER,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             UNIQUE(bank, signal_kind, fingerprint)
+         );
+         CREATE INDEX IF NOT EXISTS idx_exp_signals_bank_kind
+             ON experience_signals(bank, signal_kind, occurrences DESC, updated_at DESC);
+         CREATE TABLE IF NOT EXISTS co_edit_edges (
+             bank TEXT NOT NULL,
+             file_a TEXT NOT NULL,
+             file_b TEXT NOT NULL,
+             weight REAL NOT NULL DEFAULT 1.0,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY(bank, file_a, file_b)
+         );
+         CREATE INDEX IF NOT EXISTS idx_co_edit_bank_weight
+             ON co_edit_edges(bank, weight DESC, updated_at DESC);",
     )?;
+    ensure_memory_columns(&conn)?;
     Ok((conn, path))
 }
 
-fn open_ro_existing() -> Option<Connection> {
+fn ensure_memory_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(memories)")?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    if !cols.contains("source") {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+            [],
+        )?;
+    }
+    if !cols.contains("injected_count") {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN injected_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !cols.contains("useful_count") {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN useful_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn open_ro_existing() -> Option<Connection> {
     let path = memory_db_path();
     if !path.is_file() {
         return None;
@@ -198,6 +250,162 @@ fn open_ro_existing() -> Option<Connection> {
     .ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(150));
     Some(conn)
+}
+
+/// Open an existing `memory.sqlite` read-write without creating a new DB file when absent.
+pub(crate) fn open_rw_existing() -> Option<Connection> {
+    let path = memory_db_path();
+    if !path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(80));
+    Some(conn)
+}
+
+const MAX_AUTO_MEMORIES_PER_BANK: i64 = 12;
+
+/// Upsert an auto-distilled memory entry (`source = 'auto'`), enforcing a strict per-bank cap
+/// so spontaneous experience never bloats the project memory bank.
+pub(crate) fn upsert_auto_memory(
+    canonical_root: &Path,
+    title: &str,
+    content: &str,
+    kind: &str,
+    tags: &[&str],
+    files: &[String],
+    importance: f64,
+) -> Result<i64> {
+    let (mut conn, _) = open_rw()?;
+    let bank = project_bank(canonical_root);
+    let root_str = canonical_root.to_string_lossy().into_owned();
+    let kind_norm = normalize_kind(Some(kind))?;
+    let imp = importance.clamp(0.0, 1.0);
+    let tag_vec = normalize_tags(tags.iter().map(|s| (*s).to_owned()).collect());
+    let (norm_files, file_hashes) = capture_file_hashes(Some(canonical_root), files);
+    let tags_json = serde_json::to_string(&tag_vec)?;
+    let files_json = serde_json::to_string(&norm_files)?;
+    let hashes_json = serde_json::to_string(&file_hashes)?;
+    let now = now_epoch_secs();
+
+    let tx = conn.transaction()?;
+    let existing_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM memories WHERE bank = ?1 AND title = ?2",
+            params![&bank, title],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let id = if let Some(id) = existing_id {
+        tx.execute(
+            "UPDATE memories
+             SET content = ?1, kind = ?2, tags = ?3, files_json = ?4, file_hashes_json = ?5,
+                 importance = ?6, updated_at = ?7, root_path = COALESCE(?8, root_path)
+             WHERE id = ?9",
+            params![
+                content,
+                &kind_norm,
+                &tags_json,
+                &files_json,
+                &hashes_json,
+                imp,
+                now,
+                &root_str,
+                id,
+            ],
+        )?;
+        tx.execute("DELETE FROM memories_fts WHERE mem_id = ?1", params![id])?;
+        id
+    } else {
+        let auto_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE bank = ?1 AND source = 'auto'",
+                params![&bank],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if auto_count >= MAX_AUTO_MEMORIES_PER_BANK
+            && let Ok(evict_id) = tx.query_row(
+                "SELECT id FROM memories
+                 WHERE bank = ?1 AND source = 'auto'
+                 ORDER BY useful_count ASC, updated_at ASC, id ASC
+                 LIMIT 1",
+                params![&bank],
+                |r| r.get::<_, i64>(0),
+            )
+        {
+            let _ = tx.execute(
+                "UPDATE experience_signals SET promoted_memory_id = NULL WHERE promoted_memory_id = ?1",
+                params![evict_id],
+            );
+            let _ = tx.execute("DELETE FROM memories WHERE id = ?1", params![evict_id]);
+            let _ = tx.execute("DELETE FROM memories_fts WHERE mem_id = ?1", params![evict_id]);
+        }
+        tx.execute(
+            "INSERT INTO memories
+                (bank, root_path, title, content, kind, tags, files_json, file_hashes_json,
+                 importance, created_at, updated_at, access_count, last_accessed_at,
+                 source, injected_count, useful_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 0, ?10, 'auto', 0, 0)",
+            params![
+                &bank,
+                &root_str,
+                title,
+                content,
+                &kind_norm,
+                &tags_json,
+                &files_json,
+                &hashes_json,
+                imp,
+                now,
+            ],
+        )?;
+        tx.last_insert_rowid()
+    };
+
+    let split_tokens = build_searchable_tokens(title, content, &tag_vec, &norm_files);
+    tx.execute(
+        "INSERT INTO memories_fts (mem_id, bank, title, content, tags, split_tokens)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, &bank, title, content, tag_vec.join(" "), &split_tokens],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Increment `injected_count` for existing memories without ever creating `memory.sqlite`.
+pub(crate) fn record_memory_injections(ids: &[i64]) {
+    if ids.is_empty() || crate::experience::is_disabled() {
+        return;
+    }
+    let Some(conn) = open_rw_existing() else {
+        return;
+    };
+    for &id in ids {
+        let _ = conn.execute(
+            "UPDATE memories SET injected_count = injected_count + 1 WHERE id = ?1",
+            params![id],
+        );
+    }
+}
+
+/// Increment `useful_count` when a hinted/injected memory led directly to a verified success.
+pub(crate) fn record_memory_useful(id: i64) {
+    if crate::experience::is_disabled() {
+        return;
+    }
+    let Some(conn) = open_rw_existing() else {
+        return;
+    };
+    let _ = conn.execute(
+        "UPDATE memories SET useful_count = useful_count + 1 WHERE id = ?1",
+        params![id],
+    );
 }
 
 /// Execute a `memory` action synchronously (call via `spawn_blocking` from async handlers).
@@ -665,11 +873,11 @@ fn action_list(
 
 fn action_stats(conn: &Connection, db_path: &Path, root: Option<&Path>) -> Result<Value> {
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?;
-    let project_count: Option<i64> = root.map(|r| {
-        let bank = project_bank(r);
+    let project_bank_opt = root.map(project_bank);
+    let project_count: Option<i64> = project_bank_opt.as_deref().map(|bank| {
         conn.query_row(
             "SELECT COUNT(*) FROM memories WHERE bank = ?1",
-            params![&bank],
+            params![bank],
             |row| row.get(0),
         )
         .unwrap_or(0)
@@ -687,12 +895,75 @@ fn action_stats(conn: &Connection, db_path: &Path, root: Option<&Path>) -> Resul
         let (k, c) = row?;
         by_kind.insert(k, json!(c));
     }
+
+    let (auto_memories, total_injections, total_useful_hits, draft_signals, co_edit_edges) =
+        if let Some(bank) = project_bank_opt.as_deref() {
+            let (auto_c, inj_c, use_c): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(CASE WHEN source = 'auto' THEN 1 END),
+                            COALESCE(SUM(injected_count), 0),
+                            COALESCE(SUM(useful_count), 0)
+                     FROM memories WHERE bank = ?1",
+                    params![bank],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap_or((0, 0, 0));
+            let drafts: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM experience_signals
+                     WHERE bank = ?1 AND promoted_memory_id IS NULL AND signal_kind = 'cmd_fix'",
+                    params![bank],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let edges: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM co_edit_edges WHERE bank = ?1 AND file_a != file_b",
+                    params![bank],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (auto_c, inj_c, use_c, drafts, edges)
+        } else {
+            let (auto_c, inj_c, use_c): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(CASE WHEN source = 'auto' THEN 1 END),
+                            COALESCE(SUM(injected_count), 0),
+                            COALESCE(SUM(useful_count), 0)
+                     FROM memories",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap_or((0, 0, 0));
+            let drafts: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM experience_signals
+                     WHERE promoted_memory_id IS NULL AND signal_kind = 'cmd_fix'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let edges: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM co_edit_edges WHERE file_a != file_b",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (auto_c, inj_c, use_c, drafts, edges)
+        };
+
     Ok(json!({
         "action": "stats",
         "db_path": db_path,
         "total_memories": total,
         "project_memories": project_count,
         "global_memories": global_count,
+        "auto_memories": auto_memories,
+        "draft_signals": draft_signals,
+        "co_edit_edges": co_edit_edges,
+        "total_injections": total_injections,
+        "total_useful_hits": total_useful_hits,
         "by_kind": by_kind,
     }))
 }
@@ -710,12 +981,15 @@ struct StoredMemoryRow {
     importance: f64,
     updated_at: i64,
     access_count: i64,
+    source: String,
+    injected_count: i64,
+    useful_count: i64,
 }
 
 fn load_bank_rows(conn: &Connection, banks: &[String]) -> Result<Vec<StoredMemoryRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, bank, root_path, title, content, kind, tags, files_json, file_hashes_json,
-                importance, updated_at, access_count
+                importance, updated_at, access_count, source, injected_count, useful_count
          FROM memories
          ORDER BY importance DESC, updated_at DESC, id DESC",
     )?;
@@ -733,6 +1007,9 @@ fn load_bank_rows(conn: &Connection, banks: &[String]) -> Result<Vec<StoredMemor
             r.get::<_, f64>(9)?,
             r.get::<_, i64>(10)?,
             r.get::<_, i64>(11)?,
+            r.get::<_, String>(12)?,
+            r.get::<_, i64>(13)?,
+            r.get::<_, i64>(14)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -750,6 +1027,9 @@ fn load_bank_rows(conn: &Connection, banks: &[String]) -> Result<Vec<StoredMemor
             importance,
             updated_at,
             access_count,
+            source,
+            injected_count,
+            useful_count,
         ) = row?;
         if !banks.contains(&bank) {
             continue;
@@ -767,6 +1047,9 @@ fn load_bank_rows(conn: &Connection, banks: &[String]) -> Result<Vec<StoredMemor
             importance,
             updated_at,
             access_count,
+            source,
+            injected_count,
+            useful_count,
         });
     }
     Ok(out)
@@ -827,10 +1110,12 @@ fn action_audit(
     let mut stale_total = 0usize;
     let mut missing_total = 0usize;
     let mut unused_old_total = 0usize;
+    let mut low_roi_total = 0usize;
 
     let mut stale_items: Vec<Value> = Vec::new();
     let mut missing_items: Vec<Value> = Vec::new();
     let mut unused_old_items: Vec<Value> = Vec::new();
+    let mut low_roi_items: Vec<Value> = Vec::new();
 
     struct DupInfo {
         id: i64,
@@ -903,6 +1188,19 @@ fn action_audit(
                 }));
             }
         }
+        if row.source == "auto" && row.injected_count >= 10 && row.useful_count == 0 {
+            low_roi_total += 1;
+            if low_roi_items.len() < cap {
+                low_roi_items.push(json!({
+                    "id": row.id,
+                    "kind": row.kind,
+                    "title": row.title,
+                    "importance": row.importance,
+                    "injected_count": row.injected_count,
+                    "useful_count": row.useful_count,
+                }));
+            }
+        }
         if dup_infos.len() < 120 {
             let mut norm_files: Vec<String> =
                 row.files.iter().map(|f| normalize_rel_file(f)).collect();
@@ -954,6 +1252,18 @@ fn action_audit(
         }
     }
 
+    let mut draft_signals: i64 = 0;
+    for bank in &banks {
+        draft_signals += conn
+            .query_row(
+                "SELECT COUNT(*) FROM experience_signals
+                 WHERE bank = ?1 AND promoted_memory_id IS NULL AND signal_kind = 'cmd_fix'",
+                params![bank],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+    }
+
     Ok(json!({
         "action": "audit",
         "scope": scope,
@@ -964,11 +1274,14 @@ fn action_audit(
             "stale": stale_total,
             "missing": missing_total,
             "unused_old": unused_old_total,
+            "low_roi": low_roi_total,
+            "draft_signals": draft_signals,
             "duplicate_pairs": dup_total,
         },
         "stale": stale_items,
         "missing": missing_items,
         "unused_old": unused_old_items,
+        "low_roi": low_roi_items,
         "duplicates": duplicates,
     }))
 }
@@ -1076,6 +1389,10 @@ fn action_prune(
 
     let tx = conn.transaction()?;
     for &id in candidates.keys() {
+        let _ = tx.execute(
+            "UPDATE experience_signals SET promoted_memory_id = NULL WHERE promoted_memory_id = ?1",
+            params![id],
+        );
         tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
         tx.execute("DELETE FROM memories_fts WHERE mem_id = ?1", params![id])?;
     }
@@ -1818,7 +2135,7 @@ fn english_stems(word: &str) -> Vec<String> {
     stems
 }
 
-fn now_epoch_secs() -> i64 {
+pub(crate) fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)

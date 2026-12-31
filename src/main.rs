@@ -371,6 +371,8 @@ enum Command {
     SessionStart,
     /// Native Antigravity `PreInvocation` hook auto-recalling prompt-relevant memories once per prompt.
     PreInvocation,
+    /// Native Antigravity `Stop` hook for zero-token turn-end experience consolidation (always returns `{}`).
+    PostTurn,
     /// Detect, configure, preview, or remove integrations for supported AI coding clients.
     Setup {
         /// Client(s) to configure: `auto`, `list`, `antigravity`, `antigravity-mcp`,
@@ -438,6 +440,11 @@ async fn async_main() -> Result<()> {
         println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()));
         return Ok(());
     }
+    if matches!(cli.command, Command::PostTurn) {
+        let resp = session_start::run_post_turn_hook(cli.root).await;
+        println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()));
+        return Ok(());
+    }
 
     let root = match cli.root {
         Some(r) => r,
@@ -445,7 +452,7 @@ async fn async_main() -> Result<()> {
     };
 
     match cli.command {
-        Command::SessionStart | Command::PreInvocation => unreachable!(),
+        Command::SessionStart | Command::PreInvocation | Command::PostTurn => unreachable!(),
         Command::Mcp => mcp::serve_stdio().await,
         Command::Languages => {
             println!("{}", code_ast::supported_languages());

@@ -140,6 +140,7 @@ struct SymbolHit {
 #[allow(clippy::too_many_arguments)]
 pub fn build_repo_map(
     conn: &Connection,
+    canonical_root: Option<&Path>,
     path_prefix: Option<&str>,
     languages: Option<&[String]>,
     focus_files: Option<&[String]>,
@@ -264,7 +265,10 @@ pub fn build_repo_map(
         }
     }
 
-    // Architectural prior per file.
+    // Architectural prior per file (with optional zero-token co-edit hotspot prior).
+    let exp_priors = canonical_root
+        .map(crate::experience::file_priors)
+        .unwrap_or_default();
     let mut arch_prior = vec![1.0f64; n];
     for (idx, f) in files.iter().enumerate() {
         let exported_top = syms_by_file
@@ -277,7 +281,8 @@ pub fn build_repo_map(
         let base = arch_path_prior(&f.rel_path, has_root_src, false);
         let sym_density = 1.0 + (exported_top.min(20) as f64) * 0.06;
         let len_factor = 1.0 + ((f.line_count as f64).ln_1p() * 0.04);
-        arch_prior[idx] = base * sym_density * len_factor;
+        let exp_boost = 1.0 + exp_priors.get(&f.rel_path).copied().unwrap_or(0.0);
+        arch_prior[idx] = base * sym_density * len_factor * exp_boost;
     }
 
     // Build personalization seed vector from `focus_files` + `focus_query`.
@@ -1424,7 +1429,8 @@ pub fn search_hybrid(
         }
     }
 
-    // Apply mild architectural tie-breaking priors.
+    // Apply mild architectural tie-breaking priors + silent co-edit hotspot prior (0 extra prompt bytes).
+    let exp_priors = crate::experience::file_priors(canonical_root);
     for cand in &mut fused {
         let mut mult = 1.0f64;
         if has_root_src && is_root_primary_path(&cand.rel_path) {
@@ -1437,6 +1443,9 @@ pub fn search_hybrid(
         }
         if cand.exported {
             mult *= 1.04;
+        }
+        if let Some(&bonus) = exp_priors.get(&cand.rel_path) {
+            mult *= 1.0 + bonus;
         }
         cand.rrf_score *= mult;
     }

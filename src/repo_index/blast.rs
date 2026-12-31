@@ -433,7 +433,24 @@ pub fn analyze_blast_radius(
             })
             .collect();
 
-    Ok(json!({
+    let non_symbol_risks = detect_non_symbol_risks(&changed_files);
+
+    // High-confidence co-edited siblings (weight >= 2.0) not already covered by callers/tests.
+    let mut co_edit_exclude: HashSet<String> = changed_files.iter().cloned().collect();
+    for imp in &callers {
+        co_edit_exclude.insert(imp.rel_path.clone());
+    }
+    for imp in &tests {
+        co_edit_exclude.insert(imp.rel_path.clone());
+    }
+    let co_edited_files: Vec<Value> =
+        crate::experience::co_edited_neighbors(canonical_root, &changed_files, &co_edit_exclude, 5)
+            .into_iter()
+            .filter(|(f, _)| canonical_root.join(f).is_file())
+            .map(|(file, weight)| json!({ "file": file, "weight": weight }))
+            .collect();
+
+    let mut out = json!({
         "action": "blast_radius",
         "source": source_label,
         "changed_files": changed_files,
@@ -443,7 +460,89 @@ pub fn analyze_blast_radius(
         "total_affected_tests": total_affected_tests,
         "affected_tests": tests_json,
         "related_memories": related_memories,
-    }))
+    });
+    if !non_symbol_risks.is_empty() {
+        out["non_symbol_risks"] = json!(non_symbol_risks);
+    }
+    if !co_edited_files.is_empty() {
+        out["co_edited_files"] = json!(co_edited_files);
+    }
+    Ok(out)
+}
+
+/// Detect changed files that carry cross-cutting build, schema, CI, or plugin/hook contract
+/// risk even though they do not define AST symbols tracked by callers.
+pub(crate) fn detect_non_symbol_risks(changed_files: &[String]) -> Vec<Value> {
+    let mut risks = Vec::new();
+    for raw in changed_files {
+        let norm = raw.replace('\\', "/");
+        let trimmed = norm.trim_start_matches("./");
+        let lower = trimmed.to_ascii_lowercase();
+        let file_name = Path::new(&lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+
+        let hit: Option<(&'static str, &'static str)> = match file_name {
+            "cargo.toml"
+            | "cargo.lock"
+            | "package.json"
+            | "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "go.mod"
+            | "go.sum"
+            | "pyproject.toml"
+            | "uv.lock"
+            | "requirements.txt" => Some((
+                "manifest_lock",
+                "Dependency/build manifest change can affect workspace crates or resolution",
+            )),
+            "hooks.json" | "plugin.json" | "mcp_config.json" => Some((
+                "plugin_hook_config",
+                "Plugin/MCP/hook registration change affects client lifecycle or tool loading",
+            )),
+            "openapi.yaml" | "openapi.yml" | "openapi.json" | "swagger.json" => Some((
+                "schema_contract",
+                "API contract specification change may break external clients or generators",
+            )),
+            _ if file_name == "dockerfile"
+                || file_name.starts_with("dockerfile.")
+                || ((file_name.starts_with("docker-compose") || file_name.starts_with("compose"))
+                    && (file_name.ends_with(".yml") || file_name.ends_with(".yaml")))
+                || lower.starts_with(".github/workflows/") =>
+            {
+                Some((
+                    "ci_runtime",
+                    "CI or container runtime config change affects build/test/deploy behavior",
+                ))
+            }
+            _ if lower.ends_with(".proto")
+                || lower.ends_with(".graphql")
+                || lower.ends_with(".gql")
+                || lower.ends_with(".sql")
+                || lower.starts_with("migrations/")
+                || lower.contains("/migrations/")
+                || lower.ends_with(".schema.json")
+                || (file_name.contains("schema") && file_name.ends_with(".json")) =>
+            {
+                Some((
+                    "schema_contract",
+                    "Schema/migration/IDL change impacts persistence or wire compatibility",
+                ))
+            }
+            _ => None,
+        };
+
+        if let Some((category, reason)) = hit {
+            risks.push(json!({
+                "file": trimmed,
+                "category": category,
+                "reason": reason,
+            }));
+        }
+    }
+    risks
 }
 
 /// Parse unified diff (`+++ b/<path>`, `@@ -a,b +c,d @@`, and `+`/`-` body lines) into
@@ -706,11 +805,147 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|c| c["file"] == "src/use_core.rs"),
             "{res_focus}"
         );
+        assert!(
+            res.get("non_symbol_risks").is_none(),
+            "normal Rust edits should omit non_symbol_risks: {res}"
+        );
 
         unsafe {
             std::env::remove_var("OMP_INDEX_DIR");
             std::env::remove_var("OMP_MEMORY_DB");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn detect_non_symbol_risks_flags_contract_files_and_skips_regular_code() {
+        let normal = vec!["src/lib.rs".to_owned(), "tests/integration.rs".to_owned()];
+        assert!(detect_non_symbol_risks(&normal).is_empty());
+
+        let risky = vec![
+            "Cargo.toml".to_owned(),
+            "migrations/001_init.sql".to_owned(),
+            ".github/workflows/ci.yml".to_owned(),
+            "assets/hooks.json".to_owned(),
+            "api/service.proto".to_owned(),
+            "src/app.rs".to_owned(),
+        ];
+        let hits = detect_non_symbol_risks(&risky);
+        assert_eq!(hits.len(), 5, "{hits:?}");
+        assert_eq!(hits[0]["category"], "manifest_lock");
+        assert_eq!(hits[1]["category"], "schema_contract");
+        assert_eq!(hits[2]["category"], "ci_runtime");
+        assert_eq!(hits[3]["category"], "plugin_hook_config");
+        assert_eq!(hits[4]["category"], "schema_contract");
+    }
+
+    #[test]
+    fn co_edit_priors_boost_search_and_surface_blast_co_edited_files() -> Result<()> {
+        let _idx_guard = crate::repo_index::INDEX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mem_guard = MEMORY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::experience::clear_in_memory_state();
+
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("coedit_demo");
+        let idx_dir = tmp.path().join("indexes");
+        let mem_db = tmp.path().join("mem.sqlite");
+        fs::create_dir_all(repo.join("src"))?;
+        fs::write(
+            repo.join("src/alpha_calc.rs"),
+            "pub fn compute_tax(amount: i32) -> i32 {\n    amount * 2\n}\n",
+        )?;
+        fs::write(
+            repo.join("src/beta_calc.rs"),
+            "pub fn compute_tax(amount: i32) -> i32 {\n    amount * 2\n}\n",
+        )?;
+        fs::write(
+            repo.join("src/shared.rs"),
+            "pub fn tax_rate() -> i32 {\n    5\n}\n",
+        )?;
+        let root = repo.canonicalize()?;
+
+        unsafe {
+            std::env::set_var("OMP_INDEX_DIR", &idx_dir);
+            std::env::set_var("OMP_MEMORY_DB", &mem_db);
+            std::env::remove_var("OMP_DISABLE_AUTO_EXPERIENCE");
+        }
+
+        // Before co-edits, alphabetical tie-breaking puts alpha_calc.rs first.
+        let before = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "search".into(),
+            path: None,
+            query: Some("compute_tax".into()),
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: None,
+            focus_files: None,
+            focus_query: None,
+            refresh: Some(true),
+            limit: Some(5),
+            max_bytes: None,
+        })?;
+        assert_eq!(before["hits"][0]["file"], "src/alpha_calc.rs", "{before}");
+
+        // Record 2 co-edits on beta_calc.rs + shared.rs
+        for _ in 0..2 {
+            crate::experience::record_co_edits(
+                &root,
+                &["src/beta_calc.rs".into(), "src/shared.rs".into()],
+            );
+        }
+
+        // Silent co-edit prior now boosts beta_calc.rs to rank #1.
+        let after = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "search".into(),
+            path: None,
+            query: Some("compute_tax".into()),
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: None,
+            focus_files: None,
+            focus_query: None,
+            refresh: Some(false),
+            limit: Some(5),
+            max_bytes: None,
+        })?;
+        assert_eq!(after["hits"][0]["file"], "src/beta_calc.rs", "{after}");
+
+        // blast_radius on shared.rs surfaces beta_calc.rs under co_edited_files.
+        let blast = execute(RepoIndexInput {
+            root: root.clone(),
+            action: "blast_radius".into(),
+            path: None,
+            query: None,
+            keywords: None,
+            kind: None,
+            languages: None,
+            exported_only: None,
+            focus_files: Some(vec!["src/shared.rs".into()]),
+            focus_query: None,
+            refresh: Some(false),
+            limit: None,
+            max_bytes: None,
+        })?;
+        assert!(
+            blast["co_edited_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["file"] == "src/beta_calc.rs"),
+            "{blast}"
+        );
+
+        unsafe {
+            std::env::remove_var("OMP_INDEX_DIR");
+            std::env::remove_var("OMP_MEMORY_DB");
+        }
+        crate::experience::clear_in_memory_state();
         Ok(())
     }
 }

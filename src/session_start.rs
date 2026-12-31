@@ -8,7 +8,7 @@
 
 use std::{
     env, fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -25,7 +25,11 @@ const STDIN_TIMEOUT_MS: u64 = 500;
 const GIT_TIMEOUT_MS: u64 = 600;
 const SESSION_START_DEADLINE_MS: u64 = 3_500;
 const PRE_INVOCATION_DEADLINE_MS: u64 = 1_800;
+const POST_TURN_DEADLINE_MS: u64 = 250;
+const POST_TURN_STDIN_TIMEOUT_MS: u64 = 180;
+const POST_TURN_TAIL_MAX_BYTES: usize = 64 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 2_400;
+const MAX_VERIFIED_LINE_BYTES: usize = 140;
 const MAX_PRE_INVOCATION_BYTES: usize = 700;
 const MAX_PRE_INVOCATION_SEEN_ENTRIES: usize = 512;
 const NESTED_AGENTS_TIMEOUT_MS: u64 = 200;
@@ -142,6 +146,86 @@ pub async fn run_pre_invocation_hook(cli_root: Option<PathBuf>) -> Value {
     .unwrap_or_else(|| json!({}))
 }
 
+/// Entry point invoked by `omp-toolkit post-turn` (Antigravity `Stop` hook).
+/// Consolidates turn-end co-edit signals and maintains memory ROI in <=250ms,
+/// unconditionally returning `{}` so it never triggers an extra LLM turn (0 token cost).
+pub async fn run_post_turn_hook(cli_root: Option<PathBuf>) -> Value {
+    let raw = read_stdin_bounded(Duration::from_millis(POST_TURN_STDIN_TIMEOUT_MS));
+    let _ = timeout(
+        Duration::from_millis(POST_TURN_DEADLINE_MS),
+        tokio::task::spawn_blocking(move || {
+            build_post_turn_from_json(&raw, cli_root.as_deref())
+        }),
+    )
+    .await;
+    json!({})
+}
+
+/// Pure testable entry point for Antigravity `Stop` (`post-turn`) hook.
+/// Always returns `{}` regardless of input or errors.
+pub fn build_post_turn_from_json(raw_stdin: &str, cli_root: Option<&Path>) -> Value {
+    if crate::experience::is_disabled() || raw_stdin.trim().is_empty() {
+        return json!({});
+    }
+    let payload: Value = match serde_json::from_str::<Value>(raw_stdin.trim()) {
+        Ok(v) if v.is_object() => v,
+        _ => return json!({}),
+    };
+
+    if let Some(reason) = payload
+        .get("terminationReason")
+        .or_else(|| payload.get("termination_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && reason != "NO_TOOL_CALL"
+    {
+        return json!({});
+    }
+    if payload
+        .get("continuationActive")
+        .or_else(|| payload.get("continuation_active"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return json!({});
+    }
+
+    let Some(workspace) = resolve_workspace(&payload, cli_root) else {
+        return json!({});
+    };
+    if is_home_or_fs_root(&workspace) {
+        return json!({});
+    }
+
+    let conv_id = payload
+        .get("conversationId")
+        .or_else(|| payload.get("conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    if let Some(transcript_raw) = payload
+        .get("transcriptPath")
+        .or_else(|| payload.get("transcript_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let transcript_path = expand_tilde(transcript_raw);
+        if transcript_path.is_file() {
+            let edited = harvest_transcript_co_edits(&transcript_path, conv_id, &workspace);
+            if !edited.is_empty() {
+                crate::experience::record_co_edits(&workspace, &edited);
+            }
+        }
+    }
+
+    let _ = crate::experience::maintain_roi(&workspace);
+    json!({})
+}
+
 /// Pure testable entry point for `PreInvocation` from raw stdin JSON + optional `--root` fallback.
 pub fn build_pre_invocation_response_from_json(raw_stdin: &str, cli_root: Option<&Path>) -> Value {
     let payload: Value = if raw_stdin.trim().is_empty() {
@@ -187,6 +271,8 @@ pub fn build_pre_invocation_response_from_json(raw_stdin: &str, cli_root: Option
     if briefs.is_empty() {
         return json!({});
     }
+    let injected_ids: Vec<i64> = briefs.iter().map(|b| b.id).collect();
+    memory::record_memory_injections(&injected_ids);
 
     let mut lines = vec!["[omp-toolkit auto-memory] Relevant project memories for this prompt:".to_owned()];
     for b in briefs {
@@ -216,11 +302,11 @@ pub fn build_pre_invocation_response_from_json(raw_stdin: &str, cli_root: Option
     })
 }
 
-fn pre_invocation_seen_dir() -> Option<PathBuf> {
+fn hook_state_subdir(subdir: &str) -> Option<PathBuf> {
     if let Ok(custom) = env::var("OMP_HOOK_STATE_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("pre_invocation_seen"));
+            return Some(PathBuf::from(trimmed).join(subdir));
         }
     }
     #[cfg(target_os = "windows")]
@@ -231,7 +317,185 @@ fn pre_invocation_seen_dir() -> Option<PathBuf> {
     let base = env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    base.map(|dir| dir.join("omp-toolkit").join("pre_invocation_seen"))
+    base.map(|dir| dir.join("omp-toolkit").join(subdir))
+}
+
+fn pre_invocation_seen_dir() -> Option<PathBuf> {
+    hook_state_subdir("pre_invocation_seen")
+}
+
+fn post_turn_cursors_dir() -> Option<PathBuf> {
+    hook_state_subdir("post_turn_cursors")
+}
+
+fn decode_arg_string(val: &Value) -> Option<String> {
+    let raw = val.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() >= 2
+        && raw.starts_with('"')
+        && raw.ends_with('"')
+        && let Ok(unquoted) = serde_json::from_str::<String>(raw)
+    {
+        return Some(unquoted);
+    }
+    Some(raw.to_owned())
+}
+
+fn workspace_rel_path(canonical_ws: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        let canon = crate::path_guard::canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf());
+        let rel = canon.strip_prefix(canonical_ws).ok()?;
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if s.is_empty() { None } else { Some(s) }
+    } else {
+        let norm = trimmed.replace('\\', "/").trim_start_matches("./").to_owned();
+        if norm.is_empty() || norm.starts_with("..") {
+            None
+        } else {
+            Some(norm)
+        }
+    }
+}
+
+fn harvest_transcript_co_edits(
+    transcript_path: &Path,
+    conv_id: &str,
+    workspace: &Path,
+) -> Vec<String> {
+    let Ok(meta) = fs::metadata(transcript_path) else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Vec::new();
+    }
+
+    let key = short_blake3(format!("{conv_id}\0{}", transcript_path.display()).as_bytes());
+    let cursor_dir = post_turn_cursors_dir();
+    let cursor_file = cursor_dir.as_ref().map(|d| d.join(format!("{key}.txt")));
+    let prev_offset: u64 = cursor_file
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
+    if prev_offset == file_len {
+        return Vec::new();
+    }
+    let start_offset = if prev_offset > file_len
+        || file_len.saturating_sub(prev_offset) > POST_TURN_TAIL_MAX_BYTES as u64
+    {
+        file_len.saturating_sub(POST_TURN_TAIL_MAX_BYTES as u64)
+    } else {
+        prev_offset
+    };
+
+    let Ok(mut f) = fs::File::open(transcript_path) else {
+        return Vec::new();
+    };
+    if start_offset > 0 && f.seek(SeekFrom::Start(start_offset)).is_err() {
+        return Vec::new();
+    }
+    let to_read = (file_len - start_offset).min(POST_TURN_TAIL_MAX_BYTES as u64) as usize;
+    let mut buf = vec![0u8; to_read];
+    let Ok(n) = f.read(&mut buf) else {
+        return Vec::new();
+    };
+    buf.truncate(n);
+
+    // Advance cursor atomically before parsing.
+    if let (Some(dir), Some(marker)) = (&cursor_dir, &cursor_file) {
+        let _ = fs::create_dir_all(dir);
+        let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
+        if fs::write(&tmp, file_len.to_string()).is_ok() && fs::rename(&tmp, marker).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        if std::process::id().is_multiple_of(32) {
+            prune_pre_invocation_seen_dir(dir);
+        }
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if start_offset > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &text
+    };
+
+    let canonical_ws =
+        crate::path_guard::canonicalize_clean(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut edited = Vec::new();
+    for line in slice.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(tcs) = rec.get("tool_calls").and_then(Value::as_array) else {
+            continue;
+        };
+        for tc in tcs {
+            let name = tc.get("name").and_then(Value::as_str).unwrap_or("");
+            let Some(args) = tc.get("args").and_then(Value::as_object) else {
+                continue;
+            };
+            match name {
+                "edit_file" | "write_file" => {
+                    if let Some(p_val) = args.get("Path").or_else(|| args.get("path"))
+                        && let Some(raw_p) = decode_arg_string(p_val)
+                        && let Some(rel) = workspace_rel_path(&canonical_ws, &raw_p)
+                        && !edited.contains(&rel)
+                    {
+                        edited.push(rel);
+                    }
+                }
+                "mcp_omp-toolkit_omp_batch_edit" => {
+                    if let Some(root_val) = args.get("root")
+                        && let Some(raw_root) = decode_arg_string(root_val)
+                    {
+                        let cand_root = crate::path_guard::canonicalize_clean(Path::new(&raw_root))
+                            .unwrap_or_else(|_| PathBuf::from(raw_root));
+                        if cand_root != canonical_ws {
+                            continue;
+                        }
+                    }
+                    if let Some(edits_val) = args.get("edits") {
+                        let parsed_edits: Option<Value> = if edits_val.is_array() {
+                            Some(edits_val.clone())
+                        } else if let Some(s) = edits_val.as_str() {
+                            serde_json::from_str::<Value>(s).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(arr) = parsed_edits.as_ref().and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(raw_p) = item.get("path").and_then(Value::as_str)
+                                    && let Some(rel) = workspace_rel_path(&canonical_ws, raw_p)
+                                    && !edited.contains(&rel)
+                                {
+                                    edited.push(rel);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    edited
 }
 
 /// Lock-free sharded per-conversation dedup: returns `true` if `(conv_id, prompt_hash)`
@@ -495,6 +759,11 @@ pub async fn build_workspace_snapshot(workspace_dir: &Path) -> Option<String> {
     } else {
         collect_project_markers(workspace_dir)
     };
+    let verified_cmds = if is_home_root {
+        None
+    } else {
+        collect_verified_commands_line(workspace_dir)
+    };
     let layout_summary = if is_home_root {
         None
     } else {
@@ -527,6 +796,9 @@ pub async fn build_workspace_snapshot(workspace_dir: &Path) -> Option<String> {
     }
     if let Some(p) = project_summary {
         body_sections.push(p);
+    }
+    if let Some(v) = verified_cmds {
+        body_sections.push(v);
     }
     if let Some(idx) = index_hint {
         body_sections.push(idx);
@@ -569,6 +841,33 @@ pub async fn build_workspace_snapshot(workspace_dir: &Path) -> Option<String> {
     }
 
     Some(fit_to_bytes(&combined, MAX_SNAPSHOT_BYTES, "... [snapshot capped]"))
+}
+
+fn collect_verified_commands_line(workspace_dir: &Path) -> Option<String> {
+    let cmds = crate::experience::top_verified_commands(workspace_dir, 3);
+    if cmds.is_empty() {
+        return None;
+    }
+    let mut line = String::from("Verified: ");
+    let mut added = 0usize;
+    for (family, cmd) in cmds {
+        let piece = format!("{family}=`{cmd}`");
+        let sep = if added == 0 { "" } else { " | " };
+        if line.len() + sep.len() + piece.len() <= MAX_VERIFIED_LINE_BYTES {
+            line.push_str(sep);
+            line.push_str(&piece);
+            added += 1;
+        } else if added == 0 {
+            let budget = MAX_VERIFIED_LINE_BYTES.saturating_sub(line.len() + 3);
+            if budget >= 12 {
+                line.push_str(slice_utf8(&piece, budget));
+                line.push_str("...");
+                added += 1;
+            }
+            break;
+        }
+    }
+    if added == 0 { None } else { Some(line) }
 }
 
 fn fit_to_bytes(text: &str, limit: usize, marker: &str) -> String {
@@ -1157,5 +1456,89 @@ mod tests {
         unsafe {
             env::remove_var("OMP_MEMORY_DB");
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn session_start_includes_verified_commands_and_post_turn_consolidates_silently() {
+        let _guard = crate::memory::MEMORY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::experience::clear_in_memory_state();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(ws.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(ws.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        let ws = ws.canonicalize().unwrap();
+
+        let mem_db = tmp.path().join("exp_mem.sqlite");
+        let state_dir = tmp.path().join("hook_state");
+        unsafe {
+            env::set_var("OMP_MEMORY_DB", &mem_db);
+            env::set_var("OMP_HOOK_STATE_DIR", &state_dir);
+            env::remove_var("OMP_DISABLE_AUTO_EXPERIENCE");
+        }
+
+        // Trigger Rule-of-Two verified command
+        for _ in 0..2 {
+            crate::experience::observe_shell_outcome(
+                &ws,
+                "cargo clippy",
+                Some(101),
+                false,
+                "error: vendored crate warning",
+            );
+            crate::experience::observe_shell_outcome(
+                &ws,
+                "cargo clippy --no-deps",
+                Some(0),
+                false,
+                "ok",
+            );
+        }
+
+        let snap = build_workspace_snapshot(&ws).await.expect("snapshot");
+        assert!(snap.contains("Verified: cargo clippy=`cargo clippy --no-deps`"), "{snap}");
+        assert!(snap.len() <= MAX_SNAPSHOT_BYTES);
+
+        // Create mock transcript.jsonl with 2 co-edited files inside ws
+        let transcript = tmp.path().join("transcript.jsonl");
+        let line1 = json!({
+            "step_index": 1,
+            "tool_calls": [
+                {"name": "edit_file", "args": {"Path": ws.join("src/a.rs").to_string_lossy()}},
+                {"name": "write_file", "args": {"Path": ws.join("src/b.rs").to_string_lossy()}}
+            ]
+        });
+        fs::write(&transcript, format!("{line1}\n")).unwrap();
+
+        // Non-NO_TOOL_CALL termination is skipped cleanly and returns {}
+        let skip_payload = json!({
+            "conversationId": "conv-pt",
+            "workspacePaths": [ws],
+            "transcriptPath": transcript,
+            "terminationReason": "CANCELLED"
+        });
+        assert_eq!(build_post_turn_from_json(&skip_payload.to_string(), None), json!({}));
+        assert!(crate::experience::file_priors(&ws).is_empty());
+
+        // Normal turn end harvests co-edits and always returns {}
+        let ok_payload = json!({
+            "conversationId": "conv-pt",
+            "workspacePaths": [ws],
+            "transcriptPath": transcript,
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": false
+        });
+        assert_eq!(build_post_turn_from_json(&ok_payload.to_string(), None), json!({}));
+        let priors = crate::experience::file_priors(&ws);
+        assert!(priors.contains_key("src/a.rs"), "{priors:?}");
+        assert!(priors.contains_key("src/b.rs"), "{priors:?}");
+
+        unsafe {
+            env::remove_var("OMP_MEMORY_DB");
+            env::remove_var("OMP_HOOK_STATE_DIR");
+        }
+        crate::experience::clear_in_memory_state();
     }
 }

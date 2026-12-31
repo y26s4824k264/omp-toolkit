@@ -229,6 +229,7 @@ pub fn execute_with_warm_lsp(
             let max_bytes = input.max_bytes.unwrap_or(6_500).clamp(1_000, 8_200);
             let mut res = rank::build_repo_map(
                 &conn,
+                Some(&root),
                 scope_prefix.as_deref(),
                 input.languages.as_deref(),
                 input.focus_files.as_deref(),

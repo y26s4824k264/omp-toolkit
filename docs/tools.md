@@ -194,7 +194,7 @@ Maintains an external SQLite+FTS5 AST-chunk, symbol & import cache under `~/.cac
 - `symbols`: sub-millisecond cross-repo symbol lookup (exact/prefix/camelCase/CJK/FTS5, filterable by `kind`, `exported_only`, `path`, `languages`).
 - `rank`: `<5ms` AST-chunk BM25F file & passage window ranking (`query` / `keywords`, reading only top-K winning files from disk).
 - `references`: fast static cross-file symbol usages without LSP startup (uncapped up to 4,096 unique identifiers per file).
-- `blast_radius`: deterministic change impact analysis over uncommitted VCS diffs (or `query: "HEAD~1"` / `"staged"`, or explicit `focus_files`), mapping modified diff lines to AST symbols, external callers, affected test files, and file-bound `memory` warnings.
+- `blast_radius`: deterministic change impact analysis over uncommitted VCS diffs (or `query: "HEAD~1"` / `"staged"`, or explicit `focus_files`), mapping modified diff lines to AST symbols, external callers, affected test files, non-symbol contract/CI/schema risks (`non_symbol_risks`), high-confidence co-edited siblings (`co_edited_files`), and file-bound `memory` warnings.
 - `refresh` / `status` / `clear`: cache maintenance.
 
 **CLI**: `omp-toolkit index search --query "ReadLedger diff"`, `omp-toolkit index blast_radius --root .`, `omp-toolkit index map --root . --focus-query "repo_index"`, `omp-toolkit index symbols --query "OmpMcpServer"`
@@ -220,7 +220,7 @@ Unified reader wired to the shared session `ReadLedger` (returns compact `UNCHAN
 
 Inspired by upstream `mnemopi`: persists architecture, convention, pitfall, decision, workflow, and fact notes in `~/.cache/omp-toolkit/memory.sqlite` (`OMP_MEMORY_DB` override), with `camelCase`/stem/CJK recall, `project` / `project_and_global` / `global` scopes, automatic **`blake3` `stale_files`** detection, `SessionStart` stale demotion, and file-bound `memory_hints` surfaced in `batch_edit`, `smart_read`, and `repo_index(blast_radius)`.
 
-**Actions**: `retain`, `recall`, `list`, `edit`, `forget`, `stats`, `audit` (stale/missing/unused/duplicate health check), `prune` (dry-run default; `apply: true` deletes), `export` (grouped Markdown).
+**Actions**: `retain`, `recall`, `list`, `edit`, `forget`, `stats` (including `auto_memories`, `draft_signals`, `co_edit_edges`, `total_injections`, `total_useful_hits`), `audit` (stale/missing/unused/duplicate/`low_roi` health check), `prune` (dry-run default; `apply: true` deletes), `export` (grouped Markdown). Set `OMP_DISABLE_AUTO_EXPERIENCE=1` to opt out of automatic experience capture, hints, co-edit priors, and ROI maintenance.
 
 **CLI**: `omp-toolkit memory retain --title "..." --content "..." --file src/lib.rs`, `omp-toolkit memory audit`, `omp-toolkit memory prune --prune-missing [--apply]`, `omp-toolkit memory export > notes.md`
 
@@ -228,8 +228,10 @@ Inspired by upstream `mnemopi`: persists architecture, convention, pitfall, deci
 
 ## Utility CLI Subcommands
 
-- `omp-toolkit session-start`: Native Antigravity `SessionStart` hook emitting `<=2400` UTF-8 bytes with Git summary, project markers, cached `repo_index` summary, top `memory` briefs (with `[stale]` badge), nested `AGENTS.md` discovery (depth 1..=4), noise-filtered 2-level layout, and `>24 KB` rule truncation warning. Always exits 0.
+- `omp-toolkit session-start`: Native Antigravity `SessionStart` hook emitting `<=2400` UTF-8 bytes with Git summary, project markers, compact 1-line `Verified:` commands (`<=140B` when promoted), cached `repo_index` summary, top `memory` briefs (with `[stale]` badge), nested `AGENTS.md` discovery (depth 1..=4), noise-filtered 2-level layout, and `>24 KB` rule truncation warning. Always exits 0.
 - `omp-toolkit pre-invocation`: Native Antigravity `PreInvocation` hook auto-recalling prompt-relevant project/global memories (`<=700B`) at most once per unique `(conversationId, lastUserInput)` so multi-step tool loops never duplicate context or bust prompt cache. Always exits 0.
+- `omp-toolkit post-turn`: Native Antigravity `Stop` hook for zero-token turn-end experience consolidation (`<=250ms` budget, unconditionally returns `{}` so it never triggers an extra LLM turn): incrementally harvests workspace co-edit pairs from `transcriptPath` via per-conversation byte-offset cursors and demotes noisy low-ROI auto memories (`injected_count >= 10 && useful_count == 0`).
+- Verification & ablation scripts: `./scripts/verify-release.sh` (end-to-end release checks with formula-safe TSV output) and `./scripts/eval-ablation.sh [--baseline|--transcripts|--all]` (offline Context Byte Tax + Baseline-vs-Treatment ablation benchmark + read-only local transcript waste audit).
 - Automatic LSP pre-warm & post-edit diagnostics: `smart_read` and `code_summary` silently pre-warm matching local project language servers in the background, and `batch_edit` / `ast_edit` automatically attach bounded warm `lsp_diagnostics` after writes (`diagnostics: false` or `OMP_DISABLE_AUTO_LSP=1` to opt out).
 - `omp-toolkit setup`: Detect (`--client list`), preview (`--dry-run` / `--print <client>`), configure (`--client antigravity|auto|...`), or cleanly remove (`--remove`) integrations across 17 AI coding clients.
 - `omp-toolkit languages`: List all built-in tree-sitter AST languages.

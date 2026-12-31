@@ -1413,6 +1413,7 @@ fn build_antigravity_mcp_entry(binary: &Path, path_env: Option<String>) -> Value
 fn build_antigravity_hooks(binary: &Path) -> Value {
     let session_cmd = format!("\"{}\" session-start", binary.to_string_lossy());
     let pre_inv_cmd = format!("\"{}\" pre-invocation", binary.to_string_lossy());
+    let post_turn_cmd = format!("\"{}\" post-turn", binary.to_string_lossy());
     json!({
         "omp-toolkit-snapshot": {
             "SessionStart": [
@@ -1426,6 +1427,13 @@ fn build_antigravity_hooks(binary: &Path) -> Value {
                 {
                     "type": "command",
                     "command": pre_inv_cmd,
+                    "timeout": 3
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": post_turn_cmd,
                     "timeout": 3
                 }
             ]
@@ -1478,7 +1486,7 @@ fn antigravity_skill_markdown() -> &'static str {
     r#"---
 name: omp-code-intelligence
 description: >-
-  Use the local `omp` MCP server (self-sufficient Oh My Pi v2.3 extraction, 14 tools) for zero-embedding
+  Use the local `omp` MCP server (self-sufficient Oh My Pi v2.4 extraction, 14 tools) for zero-embedding
   incremental repo indexing (`repo_index`: RRF search, PageRank map, symbols, AST-chunk BM25F rank, references,
   blast_radius), anti-repeat-read multi-source reading (`smart_read` with secret redaction & pitfall hints,
   `code_summary`, `code_outline` with ReadLedger dedup/diff & hashline tags), full-repository AST search/refactor
@@ -1840,6 +1848,11 @@ mod tests {
             .expect("PreInvocation hook command");
         assert!(pre_inv_cmd.contains(&bin_str), "{pre_inv_cmd}");
         assert!(pre_inv_cmd.contains("pre-invocation"), "{pre_inv_cmd}");
+        let stop_cmd = hooks["omp-toolkit-snapshot"]["Stop"][0]["command"]
+            .as_str()
+            .expect("Stop hook command");
+        assert!(stop_cmd.contains(&bin_str), "{stop_cmd}");
+        assert!(stop_cmd.contains("post-turn"), "{stop_cmd}");
         let rules_path = plugin_dir.join("rules/AGENTS.md");
         assert!(rules_path.is_file());
         let rules_md = fs::read_to_string(&rules_path)?;

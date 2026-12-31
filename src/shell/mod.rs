@@ -474,6 +474,15 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
             if let Some(changed) = changed_files {
                 payload["changed_files"] = json!(changed);
             }
+            if let Some(hint) = crate::experience::observe_shell_outcome(
+                &root,
+                &command,
+                exec_res.exit_code,
+                exec_res.timed_out,
+                &chosen_text,
+            ) {
+                payload["experience_hint"] = json!(hint);
+            }
             return Ok(payload);
         }
         Err(_) => match tokio::time::timeout(EXPLICIT_BUSY_WAIT, Arc::clone(&busy).lock_owned()).await
@@ -500,6 +509,7 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
 
     let mut cancel_token = CancelToken::new(Some(timeout_ms));
     let mut abort_guard = CancelOnDrop::new(cancel_token.emplace_abort_token());
+    let cmd_for_exp = command.clone();
     let run_task = tokio::spawn(async move {
         let _busy_guard = busy_guard;
         shell
@@ -565,6 +575,15 @@ pub async fn execute(pool: &ShellPool, input: ShellInput) -> Result<Value> {
     }
     if let Some(changed) = changed_files {
         payload["changed_files"] = json!(changed);
+    }
+    if let Some(hint) = crate::experience::observe_shell_outcome(
+        &root,
+        &cmd_for_exp,
+        run_res.exit_code,
+        run_res.timed_out,
+        &chosen_text,
+    ) {
+        payload["experience_hint"] = json!(hint);
     }
     if run_res.timed_out {
         if requested_timeout_sec > MAX_MCP_SHELL_TIMEOUT_SEC {

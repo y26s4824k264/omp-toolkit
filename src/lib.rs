@@ -19,6 +19,7 @@ pub mod conflicts;
 pub mod dap;
 pub mod diff_util;
 pub mod eval;
+pub mod experience;
 pub mod lsp;
 pub mod mcp;
 pub mod memory;

@@ -12,8 +12,8 @@
 - Persistent warm LSP & DAP pools with automatic external-disk reconciliation
 - Full-power embedded Bash 5.3 / Zsh 5.9 shell (`omp-shell` + `omp-builtins` in-process coreutils + 67 TOML minimizer pipelines + AST destructive-command guard)
 - Persistent Python 3 / JavaScript (Bun/Node) Code-Mode REPL (`eval`) wired to an authenticated loopback `omp.*` bridge
-- Cross-session SQLite+FTS5 project & global knowledge memory (`memory`, `mnemopi`-inspired, with `blake3` `stale_files` verification, `SessionStart` stale demotion, `audit`/`prune`/`export`, and file-bound `memory_hints` in `batch_edit`/`smart_read`/`blast_radius`)
-- Native Rust `SessionStart` workspace snapshot hook (`session-start`, surfacing nested `AGENTS.md`, cached index summary, and top project memories) and universal `<=8.5 KB` serialized MCP response spill budgeting across all 14 tools
+- Cross-session SQLite+FTS5 project & global knowledge memory (`memory`, `mnemopi`-inspired, with `blake3` `stale_files` verification, `SessionStart` stale demotion, `audit`/`prune`/`export`, and file-bound `memory_hints` in `batch_edit`/`smart_read`/`blast_radius`) plus zero-token spontaneous experience distillation (`src/experience.rs`: `experience_signals` Rule-of-Two verified command promotion, 1-line `shell` `experience_hint`, `co_edit_edges` silent ranking priors, and `injected_count`/`useful_count` ROI self-pruning, opt-out via `OMP_DISABLE_AUTO_EXPERIENCE=1`)
+- Native Rust Antigravity hooks (`session-start` `<=2400B` snapshot with 1-line `Verified:` commands, `pre-invocation` `<=700B` prompt-aware recall, and zero-token `post-turn` `Stop` hook returning `{}` in `<50ms`) plus universal `<=8.5 KB` serialized MCP response spill budgeting across all 14 tools and offline verification/ablation harnesses (`scripts/verify-release.sh`, `scripts/eval-ablation.sh`)
 
 ---
 
