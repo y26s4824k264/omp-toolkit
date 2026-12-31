@@ -63,30 +63,32 @@ const QUERY_FILLER_WORDS: &[&str] = &[
     "文件",
 ];
 
-const GENERIC_FILE_STEMS: &[&str] = &[
+pub(super) const GENERIC_FILE_STEMS: &[&str] = &[
     "mod", "lib", "main", "index", "types", "type", "utils", "util", "helper", "helpers",
     "error", "errors", "config", "common", "base", "test", "tests", "spec", "init", "readme",
 ];
 
 #[derive(Debug, Clone)]
-struct FileRow {
-    id: i64,
-    rel_path: String,
-    lang: String,
-    line_count: u32,
-    imports: Vec<String>,
-    tokens: HashSet<String>,
+pub(super) struct FileRow {
+    pub(super) id: i64,
+    pub(super) rel_path: String,
+    pub(super) lang: String,
+    #[allow(dead_code)]
+    pub(super) line_count: u32,
+    pub(super) imports: Vec<String>,
+    pub(super) tokens: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
-struct SymRow {
-    file_id: i64,
-    name: String,
-    parent_name: Option<String>,
-    kind: String,
-    start_line: u32,
-    end_line: u32,
-    exported: bool,
+pub(super) struct SymRow {
+    #[allow(dead_code)]
+    pub(super) file_id: i64,
+    pub(super) name: String,
+    pub(super) parent_name: Option<String>,
+    pub(super) kind: String,
+    pub(super) start_line: u32,
+    pub(super) end_line: u32,
+    pub(super) exported: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -546,7 +548,7 @@ fn format_map_symbols(syms: &[&SymRow], max_syms: usize) -> String {
     out.join(", ")
 }
 
-fn kind_priority(kind: &str) -> u8 {
+pub(super) fn kind_priority(kind: &str) -> u8 {
     match kind {
         "struct" | "class" | "interface" | "trait" | "enum" => 0,
         "function" | "method" => 1,
@@ -2191,7 +2193,7 @@ fn infer_lang_from_path(rel_path: &str) -> String {
     .to_owned()
 }
 
-fn load_filtered_files(
+pub(super) fn load_filtered_files(
     conn: &Connection,
     path_prefix: Option<&str>,
     languages: Option<&[String]>,
@@ -2263,7 +2265,7 @@ fn load_symbols_for_files(conn: &Connection, files: &[FileRow]) -> Result<Vec<Sy
     Ok(out)
 }
 
-fn load_symbols_for_file_id(conn: &Connection, file_id: i64) -> Result<Vec<SymRow>> {
+pub(super) fn load_symbols_for_file_id(conn: &Connection, file_id: i64) -> Result<Vec<SymRow>> {
     let mut stmt = conn.prepare(
         "SELECT file_id, name, parent_name, kind, start_line, end_line, exported
          FROM symbols WHERE file_id = ?1 ORDER BY start_line ASC",
@@ -2286,7 +2288,7 @@ fn load_symbols_for_file_id(conn: &Connection, file_id: i64) -> Result<Vec<SymRo
     Ok(out)
 }
 
-fn find_enclosing_symbol(syms: &[SymRow], line_no: u32) -> Option<String> {
+pub(super) fn find_enclosing_symbol(syms: &[SymRow], line_no: u32) -> Option<String> {
     syms.iter()
         .filter(|s| s.start_line <= line_no && line_no <= s.end_line)
         .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
@@ -2341,7 +2343,7 @@ fn normalize_lang_filter(languages: Option<&[String]>) -> Option<HashSet<String>
     )
 }
 
-fn normalize_rel(raw: &str) -> String {
+pub(super) fn normalize_rel(raw: &str) -> String {
     raw.trim()
         .replace('\\', "/")
         .trim_start_matches("./")
@@ -2349,7 +2351,7 @@ fn normalize_rel(raw: &str) -> String {
         .to_owned()
 }
 
-fn is_test_path(rel_path: &str) -> bool {
+pub(super) fn is_test_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     lower.contains("/test/")
         || lower.contains("/tests/")
@@ -2362,7 +2364,7 @@ fn is_test_path(rel_path: &str) -> bool {
         || lower.ends_with("_test.py")
 }
 
-fn clip_line(line: &str, max_bytes: usize) -> String {
+pub(super) fn clip_line(line: &str, max_bytes: usize) -> String {
     if line.len() <= max_bytes {
         return line.to_owned();
     }

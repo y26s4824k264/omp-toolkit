@@ -8,6 +8,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,44 +37,59 @@ const VALID_KINDS: &[&str] = &[
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct MemoryInput {
-    /// `retain`, `recall`, `list`, `edit`, `forget`, or `stats`.
+    /// `retain`|`recall`|`list`|`edit`|`forget`|`stats`|`audit`|`prune`|`export`.
     pub action: String,
     /// Absolute project root.
     #[serde(default)]
     pub root: Option<PathBuf>,
-    /// `"project"` (default), `"project_and_global"`, or `"global"`.
+    /// `"project"`|`"project_and_global"`|`"global"`.
     #[serde(default)]
     pub scope: Option<String>,
     /// Memory ID (`edit`/`forget`).
     #[serde(default)]
     pub id: Option<i64>,
-    /// Short unique title (`retain` upserts by title).
+    /// Unique title (upserts on `retain`).
     #[serde(default)]
     pub title: Option<String>,
-    /// Concise knowledge note (`retain`/`edit`).
+    /// Knowledge note (`retain`/`edit`).
     #[serde(default)]
     pub content: Option<String>,
-    /// `architecture`, `convention`, `pitfall`, `decision`, `workflow`, or `fact`.
+    /// `architecture`|`convention`|`pitfall`|`decision`|`workflow`|`fact`.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Tags (e.g. `["auth", "db"]`).
+    /// Tags.
     #[serde(default)]
     pub tags: Option<Vec<String>>,
-    /// Single tag filter (`list`/`recall`).
+    /// Tag filter.
     #[serde(default)]
     pub tag: Option<String>,
-    /// Related relative file paths tracked via `blake3` for staleness.
+    /// Relative paths tracked via `blake3`.
     #[serde(default)]
     pub files: Option<Vec<String>>,
-    /// Weight in `0.0..=1.0` (default: `0.7`).
+    /// `0.0..=1.0` (default `0.7`).
     #[serde(default)]
     pub importance: Option<f64>,
-    /// Query string for `recall`.
+    /// Recall query.
     #[serde(default)]
     pub query: Option<String>,
-    /// Max results (default: 8).
+    /// Max items.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// For `prune`: `true` deletes (default `false` preview).
+    #[serde(default)]
+    pub apply: Option<bool>,
+    /// Memory IDs to prune.
+    #[serde(default)]
+    pub ids: Option<Vec<i64>>,
+    /// Unused-age days (`audit`/`prune`).
+    #[serde(default)]
+    pub older_than_days: Option<u64>,
+    /// Prune notes with all tracked files missing.
+    #[serde(default)]
+    pub prune_missing: Option<bool>,
+    /// Prune notes with stale files (default `false`).
+    #[serde(default)]
+    pub prune_stale: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +99,13 @@ pub struct MemoryBrief {
     pub title: String,
     pub snippet: String,
     pub stale: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProjectMemorySummary {
+    pub items: Vec<MemoryBrief>,
+    pub total_count: usize,
+    pub stale_count: usize,
 }
 
 /// Resolve the SQLite database path for `memory`.
@@ -207,8 +230,11 @@ pub fn execute(input: MemoryInput) -> Result<Value> {
         "edit" => action_edit(&mut conn, canonical_root.as_deref(), input),
         "forget" => action_forget(&mut conn, input.id),
         "stats" => action_stats(&conn, &db_path, canonical_root.as_deref()),
+        "audit" => action_audit(&conn, canonical_root.as_deref(), &scope, input),
+        "prune" => action_prune(&mut conn, canonical_root.as_deref(), &scope, input),
+        "export" => action_export(&conn, canonical_root.as_deref(), &scope, input),
         other => bail!(
-            "unsupported memory action '{other}'; expected one of: retain, recall, list, edit, forget, stats"
+            "unsupported memory action '{other}'; expected one of: retain, recall, list, edit, forget, stats, audit, prune, export"
         ),
     }
 }
@@ -671,25 +697,525 @@ fn action_stats(conn: &Connection, db_path: &Path, root: Option<&Path>) -> Resul
     }))
 }
 
-/// Fast read-only helper for `session-start` hook to surface top architectural/pitfall notes.
-pub fn top_project_memories(workspace_dir: &Path, limit: usize) -> Vec<MemoryBrief> {
+struct StoredMemoryRow {
+    id: i64,
+    bank: String,
+    root_path: Option<String>,
+    title: String,
+    content: String,
+    kind: String,
+    tags: Vec<String>,
+    files: Vec<String>,
+    hashes: BTreeMap<String, String>,
+    importance: f64,
+    updated_at: i64,
+    access_count: i64,
+}
+
+fn load_bank_rows(conn: &Connection, banks: &[String]) -> Result<Vec<StoredMemoryRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, bank, root_path, title, content, kind, tags, files_json, file_hashes_json,
+                importance, updated_at, access_count
+         FROM memories
+         ORDER BY importance DESC, updated_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, f64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, i64>(11)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            id,
+            bank,
+            root_path,
+            title,
+            content,
+            kind,
+            tags_json,
+            files_json,
+            hashes_json,
+            importance,
+            updated_at,
+            access_count,
+        ) = row?;
+        if !banks.contains(&bank) {
+            continue;
+        }
+        out.push(StoredMemoryRow {
+            id,
+            bank,
+            root_path,
+            title,
+            content,
+            kind,
+            tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+            files: serde_json::from_str(&files_json).unwrap_or_default(),
+            hashes: serde_json::from_str(&hashes_json).unwrap_or_default(),
+            importance,
+            updated_at,
+            access_count,
+        });
+    }
+    Ok(out)
+}
+
+fn compact_snippet(content: &str, max_bytes: usize) -> String {
+    let first_line = content.lines().next().unwrap_or("").trim();
+    if first_line.len() <= max_bytes {
+        first_line.to_owned()
+    } else {
+        let cut = first_line.floor_char_boundary(max_bytes.saturating_sub(3));
+        format!("{}...", &first_line[..cut])
+    }
+}
+
+fn normalize_rel_file(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned()
+}
+
+fn title_token_set(title: &str) -> HashSet<String> {
+    expand_query_tokens(title)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| t.chars().count() >= 2)
+        .collect()
+}
+
+fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    if inter == 0 {
+        return 0.0;
+    }
+    let union = a.len() + b.len() - inter;
+    (inter as f64) / (union as f64)
+}
+
+fn action_audit(
+    conn: &Connection,
+    root: Option<&Path>,
+    scope: &str,
+    input: MemoryInput,
+) -> Result<Value> {
+    let banks = resolve_read_banks(root, scope)?;
+    let rows = load_bank_rows(conn, &banks)?;
+    let cap = input.limit.unwrap_or(20).clamp(1, 50);
+    let older_than_days = input.older_than_days.unwrap_or(30);
+    let min_age_secs = (older_than_days as i64).saturating_mul(86_400);
+    let now = now_epoch_secs();
+
+    let mut total = 0usize;
+    let mut fresh = 0usize;
+    let mut stale_total = 0usize;
+    let mut missing_total = 0usize;
+    let mut unused_old_total = 0usize;
+
+    let mut stale_items: Vec<Value> = Vec::new();
+    let mut missing_items: Vec<Value> = Vec::new();
+    let mut unused_old_items: Vec<Value> = Vec::new();
+
+    struct DupInfo {
+        id: i64,
+        bank: String,
+        kind: String,
+        title: String,
+        tokens: HashSet<String>,
+        norm_files: Vec<String>,
+    }
+    let mut dup_infos: Vec<DupInfo> = Vec::new();
+
+    for row in &rows {
+        total += 1;
+        let root_buf = root
+            .map(Path::to_path_buf)
+            .or_else(|| row.root_path.as_deref().map(PathBuf::from));
+        let (stale_files, missing_files) = check_file_staleness(root_buf.as_deref(), &row.hashes);
+        let is_stale = !stale_files.is_empty();
+        let is_missing = !missing_files.is_empty();
+        if !is_stale && !is_missing {
+            fresh += 1;
+        }
+        let snippet = compact_snippet(&row.content, 100);
+        if is_stale {
+            stale_total += 1;
+            if stale_items.len() < cap {
+                let mut item = json!({
+                    "id": row.id,
+                    "kind": row.kind,
+                    "title": row.title,
+                    "importance": row.importance,
+                    "updated_at": row.updated_at,
+                    "access_count": row.access_count,
+                    "stale_files": stale_files,
+                    "snippet": snippet,
+                });
+                if is_missing {
+                    item["missing_files"] = json!(missing_files);
+                }
+                stale_items.push(item);
+            }
+        }
+        if is_missing {
+            missing_total += 1;
+            if missing_items.len() < cap {
+                let all_missing = !row.files.is_empty() && missing_files.len() >= row.files.len();
+                missing_items.push(json!({
+                    "id": row.id,
+                    "kind": row.kind,
+                    "title": row.title,
+                    "importance": row.importance,
+                    "updated_at": row.updated_at,
+                    "missing_files": missing_files,
+                    "all_files_missing": all_missing,
+                    "snippet": snippet,
+                }));
+            }
+        }
+        let age_secs = now.saturating_sub(row.updated_at);
+        if row.access_count == 0 && age_secs >= min_age_secs && row.importance < 0.85 {
+            unused_old_total += 1;
+            if unused_old_items.len() < cap {
+                unused_old_items.push(json!({
+                    "id": row.id,
+                    "kind": row.kind,
+                    "title": row.title,
+                    "importance": row.importance,
+                    "age_days": age_secs / 86_400,
+                    "snippet": snippet,
+                }));
+            }
+        }
+        if dup_infos.len() < 120 {
+            let mut norm_files: Vec<String> =
+                row.files.iter().map(|f| normalize_rel_file(f)).collect();
+            norm_files.sort();
+            norm_files.dedup();
+            dup_infos.push(DupInfo {
+                id: row.id,
+                bank: row.bank.clone(),
+                kind: row.kind.clone(),
+                title: row.title.clone(),
+                tokens: title_token_set(&row.title),
+                norm_files,
+            });
+        }
+    }
+
+    let mut dup_total = 0usize;
+    let mut duplicates: Vec<Value> = Vec::new();
+    let dup_cap = cap.min(20);
+    for i in 0..dup_infos.len() {
+        for j in (i + 1)..dup_infos.len() {
+            let a = &dup_infos[i];
+            let b = &dup_infos[j];
+            if a.bank != b.bank {
+                continue;
+            }
+            let same_files =
+                a.kind == b.kind && !a.norm_files.is_empty() && a.norm_files == b.norm_files;
+            let sim = jaccard_similarity(&a.tokens, &b.tokens);
+            if same_files || sim >= 0.70 {
+                dup_total += 1;
+                if duplicates.len() < dup_cap {
+                    let reason = if same_files && sim >= 0.70 {
+                        "similar_title_and_same_files"
+                    } else if same_files {
+                        "same_kind_and_files"
+                    } else {
+                        "similar_title"
+                    };
+                    duplicates.push(json!({
+                        "ids": [a.id, b.id],
+                        "titles": [a.title, b.title],
+                        "kind": a.kind,
+                        "reason": reason,
+                        "title_similarity": (sim * 100.0).round() / 100.0,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "action": "audit",
+        "scope": scope,
+        "older_than_days": older_than_days,
+        "summary": {
+            "total": total,
+            "fresh": fresh,
+            "stale": stale_total,
+            "missing": missing_total,
+            "unused_old": unused_old_total,
+            "duplicate_pairs": dup_total,
+        },
+        "stale": stale_items,
+        "missing": missing_items,
+        "unused_old": unused_old_items,
+        "duplicates": duplicates,
+    }))
+}
+
+fn action_prune(
+    conn: &mut Connection,
+    root: Option<&Path>,
+    scope: &str,
+    input: MemoryInput,
+) -> Result<Value> {
+    let explicit_ids: HashSet<i64> = input.ids.unwrap_or_default().into_iter().collect();
+    let prune_missing = input.prune_missing.unwrap_or(false);
+    let prune_stale = input.prune_stale.unwrap_or(false);
+    let older_than_days = input.older_than_days;
+    ensure!(
+        !explicit_ids.is_empty() || prune_missing || prune_stale || older_than_days.is_some(),
+        "memory action='prune' requires at least one criterion: `ids`, `prune_missing: true`, `prune_stale: true`, or `older_than_days`"
+    );
+
+    let apply = input.apply.unwrap_or(false);
+    let now = now_epoch_secs();
+    let banks = resolve_read_banks(root, scope)?;
+    let mut candidates: BTreeMap<i64, (String, String, Vec<&'static str>)> = BTreeMap::new();
+
+    if !explicit_ids.is_empty() {
+        let mut stmt = conn.prepare("SELECT id, kind, title FROM memories WHERE id = ?1")?;
+        let mut sorted_ids: Vec<i64> = explicit_ids.iter().copied().collect();
+        sorted_ids.sort_unstable();
+        for id in sorted_ids {
+            if let Ok((found_id, kind, title)) =
+                stmt.query_row(params![id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+            {
+                candidates
+                    .entry(found_id)
+                    .or_insert_with(|| (kind, title, Vec::new()))
+                    .2
+                    .push("explicit_id");
+            }
+        }
+    }
+
+    if prune_missing || prune_stale || older_than_days.is_some() {
+        let rows = load_bank_rows(conn, &banks)?;
+        let min_age_secs = older_than_days.map(|d| (d as i64).saturating_mul(86_400));
+        for row in &rows {
+            let root_buf = root
+                .map(Path::to_path_buf)
+                .or_else(|| row.root_path.as_deref().map(PathBuf::from));
+            let (stale_files, missing_files) =
+                check_file_staleness(root_buf.as_deref(), &row.hashes);
+            let mut reasons: Vec<&'static str> = Vec::new();
+            if prune_missing && !row.files.is_empty() && missing_files.len() >= row.files.len() {
+                reasons.push("all_files_missing");
+            }
+            if prune_stale && !stale_files.is_empty() {
+                reasons.push("stale_files");
+            }
+            if let Some(min_age) = min_age_secs
+                && row.access_count == 0
+                && now.saturating_sub(row.updated_at) >= min_age
+                && row.importance < 0.85
+            {
+                reasons.push("unused_old");
+            }
+            if !reasons.is_empty() {
+                let entry = candidates
+                    .entry(row.id)
+                    .or_insert_with(|| (row.kind.clone(), row.title.clone(), Vec::new()));
+                for r in reasons {
+                    if !entry.2.contains(&r) {
+                        entry.2.push(r);
+                    }
+                }
+            }
+        }
+    }
+
+    let items: Vec<Value> = candidates
+        .iter()
+        .map(|(id, (kind, title, reasons))| {
+            json!({
+                "id": id,
+                "kind": kind,
+                "title": title,
+                "reasons": reasons,
+            })
+        })
+        .collect();
+
+    if !apply {
+        return Ok(json!({
+            "action": "prune",
+            "dry_run": true,
+            "scope": scope,
+            "count": items.len(),
+            "candidates": items,
+        }));
+    }
+
+    let tx = conn.transaction()?;
+    for &id in candidates.keys() {
+        tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM memories_fts WHERE mem_id = ?1", params![id])?;
+    }
+    tx.commit()?;
+
+    Ok(json!({
+        "action": "prune",
+        "dry_run": false,
+        "scope": scope,
+        "deleted_count": items.len(),
+        "deleted": items,
+    }))
+}
+
+fn action_export(
+    conn: &Connection,
+    root: Option<&Path>,
+    scope: &str,
+    input: MemoryInput,
+) -> Result<Value> {
+    let banks = resolve_read_banks(root, scope)?;
+    let kind_filter = input.kind.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let tag_filter = input.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let rows = load_bank_rows(conn, &banks)?;
+
+    let mut grouped: BTreeMap<String, Vec<&StoredMemoryRow>> = BTreeMap::new();
+    let mut count = 0usize;
+    for row in &rows {
+        if let Some(kf) = kind_filter
+            && !row.kind.eq_ignore_ascii_case(kf)
+        {
+            continue;
+        }
+        if let Some(tf) = tag_filter
+            && !row.tags.iter().any(|t| t.eq_ignore_ascii_case(tf))
+        {
+            continue;
+        }
+        grouped.entry(row.kind.clone()).or_default().push(row);
+        count += 1;
+    }
+
+    let kind_order = [
+        "pitfall",
+        "convention",
+        "architecture",
+        "decision",
+        "workflow",
+        "fact",
+    ];
+    let mut md = format!("# OMP Memories ({scope}, {count} entries)\n");
+    let mut emitted_kinds: HashSet<String> = HashSet::new();
+
+    for kind_name in kind_order
+        .iter()
+        .copied()
+        .chain(grouped.keys().map(String::as_str))
+    {
+        if !emitted_kinds.insert(kind_name.to_owned()) {
+            continue;
+        }
+        let Some(entries) = grouped.get(kind_name) else {
+            continue;
+        };
+        let _ = writeln!(md, "\n## {kind_name}");
+        for row in entries {
+            let root_buf = root
+                .map(Path::to_path_buf)
+                .or_else(|| row.root_path.as_deref().map(PathBuf::from));
+            let (stale_files, missing_files) =
+                check_file_staleness(root_buf.as_deref(), &row.hashes);
+            let stale_badge = if !stale_files.is_empty() || !missing_files.is_empty() {
+                " [stale]"
+            } else {
+                ""
+            };
+            let mut meta = vec![format!("importance: {:.2}", row.importance)];
+            if !row.tags.is_empty() {
+                meta.push(format!("tags: {}", row.tags.join(", ")));
+            }
+            if !row.files.is_empty() {
+                meta.push(format!("files: {}", row.files.join(", ")));
+            }
+            let _ = writeln!(
+                md,
+                "- **#{} {}** ({}){}",
+                row.id,
+                row.title,
+                meta.join(" | "),
+                stale_badge
+            );
+            for line in row.content.lines() {
+                let _ = writeln!(md, "  {line}");
+            }
+        }
+    }
+
+    Ok(json!({
+        "action": "export",
+        "scope": scope,
+        "count": count,
+        "markdown": md,
+    }))
+}
+
+/// Fast read-only helper for `session-start` hook: prioritizes fresh memories over stale ones,
+/// caps stale items to at most 1 slot, and returns total/stale counts for compact folding.
+pub fn top_project_memories_summary(workspace_dir: &Path, limit: usize) -> ProjectMemorySummary {
+    if limit == 0 {
+        return ProjectMemorySummary::default();
+    }
     let Ok(canonical) = crate::path_guard::canonicalize_clean(workspace_dir) else {
-        return Vec::new();
+        return ProjectMemorySummary::default();
     };
     let Some(conn) = open_ro_existing() else {
-        return Vec::new();
+        return ProjectMemorySummary::default();
     };
     let bank = project_bank(&canonical);
+    let total_count: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE bank = ?1",
+            params![&bank],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+    if total_count == 0 {
+        return ProjectMemorySummary::default();
+    }
+    let scan_limit = (limit.saturating_mul(5)).clamp(24, 100) as i64;
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, kind, title, content, file_hashes_json
          FROM memories
          WHERE bank = ?1
-         ORDER BY importance DESC, updated_at DESC
+         ORDER BY importance DESC, updated_at DESC, id DESC
          LIMIT ?2",
     ) else {
-        return Vec::new();
+        return ProjectMemorySummary::default();
     };
-    let Ok(rows) = stmt.query_map(params![&bank, limit as i64], |r| {
+    let Ok(rows) = stmt.query_map(params![&bank, scan_limit], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -698,30 +1224,143 @@ pub fn top_project_memories(workspace_dir: &Path, limit: usize) -> Vec<MemoryBri
             r.get::<_, String>(4)?,
         ))
     }) else {
-        return Vec::new();
+        return ProjectMemorySummary::default();
     };
-    let mut out = Vec::new();
+
+    let mut fresh: Vec<MemoryBrief> = Vec::new();
+    let mut stale_list: Vec<MemoryBrief> = Vec::new();
     for row in rows.flatten() {
         let (id, kind, title, content, hashes_json) = row;
         let hashes: BTreeMap<String, String> = serde_json::from_str(&hashes_json).unwrap_or_default();
         let (stale_files, missing_files) = check_file_staleness(Some(&canonical), &hashes);
         let stale = !stale_files.is_empty() || !missing_files.is_empty();
-        let first_line = content.lines().next().unwrap_or("").trim();
-        let snippet = if first_line.len() <= 100 {
-            first_line.to_owned()
-        } else {
-            let cut = first_line.floor_char_boundary(97);
-            format!("{}...", &first_line[..cut])
-        };
-        out.push(MemoryBrief {
+        let brief = MemoryBrief {
             id,
             kind,
             title,
-            snippet,
+            snippet: compact_snippet(&content, 100),
             stale,
-        });
+        };
+        if stale {
+            stale_list.push(brief);
+        } else {
+            fresh.push(brief);
+        }
     }
-    out
+
+    let stale_count = stale_list.len();
+    let mut items: Vec<MemoryBrief> = fresh.into_iter().take(limit).collect();
+    if items.len() < limit
+        && let Some(first_stale) = stale_list.into_iter().next()
+    {
+        items.push(first_stale);
+    }
+
+    ProjectMemorySummary {
+        items,
+        total_count,
+        stale_count,
+    }
+}
+
+/// Fast read-only helper for `session-start` hook to surface top architectural/pitfall notes.
+pub fn top_project_memories(workspace_dir: &Path, limit: usize) -> Vec<MemoryBrief> {
+    top_project_memories_summary(workspace_dir, limit).items
+}
+
+/// Ultra-fast read-only lookup for memories bound to specific relative file paths
+/// (used by `batch_edit`, `smart_read`, and `repo_index(action="blast_radius")`).
+/// Never creates `memory.sqlite` if absent.
+pub fn memories_for_files(
+    workspace_dir: &Path,
+    rel_paths: &[String],
+    kinds: &[&str],
+    limit: usize,
+) -> Vec<MemoryBrief> {
+    if rel_paths.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let Ok(canonical) = crate::path_guard::canonicalize_clean(workspace_dir) else {
+        return Vec::new();
+    };
+    let Some(conn) = open_ro_existing() else {
+        return Vec::new();
+    };
+    let target_set: HashSet<String> = rel_paths
+        .iter()
+        .map(|p| normalize_rel_file(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if target_set.is_empty() {
+        return Vec::new();
+    }
+    let bank = project_bank(&canonical);
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, kind, title, content, files_json, file_hashes_json, importance, updated_at
+         FROM memories
+         WHERE bank = ?1 AND files_json != '[]'",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![&bank], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, f64>(6)?,
+            r.get::<_, i64>(7)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut matched: Vec<(u8, u8, f64, i64, MemoryBrief)> = Vec::new();
+    for row in rows.flatten() {
+        let (id, kind, title, content, files_json, hashes_json, importance, updated_at) = row;
+        if !kinds.is_empty() && !kinds.iter().any(|k| kind.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+        if !files
+            .iter()
+            .any(|f| target_set.contains(&normalize_rel_file(f)))
+        {
+            continue;
+        }
+        let hashes: BTreeMap<String, String> = serde_json::from_str(&hashes_json).unwrap_or_default();
+        let (stale_files, missing_files) = check_file_staleness(Some(&canonical), &hashes);
+        let stale = !stale_files.is_empty() || !missing_files.is_empty();
+        let kind_rank = match kind.as_str() {
+            "pitfall" => 0,
+            "convention" => 1,
+            _ => 2,
+        };
+        matched.push((
+            kind_rank,
+            u8::from(stale),
+            importance,
+            updated_at,
+            MemoryBrief {
+                id,
+                kind,
+                title,
+                snippet: compact_snippet(&content, 120),
+                stale,
+            },
+        ));
+    }
+
+    matched.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.4.id.cmp(&a.4.id))
+    });
+    matched.into_iter().take(limit).map(|(_, _, _, _, b)| b).collect()
 }
 
 const PROMPT_STOPWORDS: &[&str] = &[
@@ -892,30 +1531,36 @@ pub fn recall_for_prompt(workspace_dir: &Path, query: &str, limit: usize) -> Vec
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.cmp(&a.1))
     });
-    scored
+    // Defer blake3 staleness hashing to top-N candidates only, applying a 0.7x
+    // demotion to stale entries so fresh memories rank ahead of equally relevant stale ones.
+    let top_n = limit.saturating_mul(3).max(6);
+    let mut ranked: Vec<(f64, MemoryBrief)> = scored
         .into_iter()
-        .take(limit)
-        .map(|(_, id, kind, title, content, hashes_json)| {
+        .take(top_n)
+        .map(|(score, id, kind, title, content, hashes_json)| {
             let hashes: BTreeMap<String, String> =
                 serde_json::from_str(&hashes_json).unwrap_or_default();
             let (stale_files, missing_files) = check_file_staleness(Some(&canonical), &hashes);
             let stale = !stale_files.is_empty() || !missing_files.is_empty();
-            let first_line = content.lines().next().unwrap_or("").trim();
-            let snippet = if first_line.len() <= 140 {
-                first_line.to_owned()
-            } else {
-                let cut = first_line.floor_char_boundary(137);
-                format!("{}...", &first_line[..cut])
-            };
-            MemoryBrief {
-                id,
-                kind,
-                title,
-                snippet,
-                stale,
-            }
+            let adjusted = if stale { score * 0.7 } else { score };
+            (
+                adjusted,
+                MemoryBrief {
+                    id,
+                    kind,
+                    title,
+                    snippet: compact_snippet(&content, 140),
+                    stale,
+                },
+            )
         })
-        .collect()
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.id.cmp(&a.1.id))
+    });
+    ranked.into_iter().take(limit).map(|(_, brief)| brief).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1341,6 +1986,185 @@ mod tests {
         let stale_hits = recall_for_prompt(&root, "rotary elevator", 3);
         assert_eq!(stale_hits.len(), 1);
         assert!(stale_hits[0].stale);
+
+        unsafe {
+            std::env::remove_var("OMP_MEMORY_DB");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn memory_audit_prune_export_stale_demotion_and_file_lookup() -> Result<()> {
+        let _guard = MEMORY_ENV_LOCK.lock().unwrap();
+        let db_dir = tempfile::tempdir()?;
+        let db_file = db_dir.path().join("maint_mem.sqlite");
+        let repo = tempfile::tempdir()?;
+        let root = repo.path().canonicalize()?;
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/stale_a.rs"), "pub fn a() {}\n")?;
+        fs::write(root.join("src/stale_b.rs"), "pub fn b() {}\n")?;
+        fs::write(root.join("src/missing.rs"), "pub fn gone() {}\n")?;
+        fs::write(root.join("src/fresh.rs"), "pub fn ok() {}\n")?;
+        unsafe {
+            std::env::set_var("OMP_MEMORY_DB", &db_file);
+        }
+
+        // Fast-path: memories_for_files never creates DB when absent.
+        assert!(memories_for_files(&root, &["src/fresh.rs".into()], &["pitfall"], 2).is_empty());
+        assert!(!db_file.exists());
+
+        // Retain 2 stale-to-be notes, 1 missing-to-be note, 2 fresh notes (pitfall + convention on same file),
+        // and 1 duplicate-title note.
+        let s1 = execute(MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Old Release v1".into()),
+            content: Some("Release summary one".into()),
+            kind: Some("architecture".into()),
+            files: Some(vec!["src/stale_a.rs".into()]),
+            importance: Some(0.95),
+            ..Default::default()
+        })?;
+        let _s2 = execute(MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Old Release v2".into()),
+            content: Some("Release summary two".into()),
+            kind: Some("architecture".into()),
+            files: Some(vec!["src/stale_b.rs".into()]),
+            importance: Some(0.95),
+            ..Default::default()
+        })?;
+        let m1 = execute(MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Deleted Module Note".into()),
+            content: Some("Tracks a file that will be removed".into()),
+            kind: Some("fact".into()),
+            files: Some(vec!["src/missing.rs".into()]),
+            importance: Some(0.6),
+            ..Default::default()
+        })?;
+        let _f_conv = execute(MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Fresh Convention".into()),
+            content: Some("Always validate fresh inputs".into()),
+            kind: Some("convention".into()),
+            files: Some(vec!["src/fresh.rs".into()]),
+            importance: Some(0.9),
+            ..Default::default()
+        })?;
+        let _f_pit = execute(MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Fresh Pitfall".into()),
+            content: Some("Never skip lock guard in fresh.rs".into()),
+            kind: Some("pitfall".into()),
+            files: Some(vec!["src/fresh.rs".into()]),
+            importance: Some(0.75),
+            ..Default::default()
+        })?;
+        let _dup = execute(MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Old Release v1 copy".into()),
+            content: Some("Duplicate release note".into()),
+            kind: Some("architecture".into()),
+            files: Some(vec!["src/stale_a.rs".into()]),
+            importance: Some(0.5),
+            ..Default::default()
+        })?;
+
+        // Mutate stale files & delete missing file.
+        fs::write(root.join("src/stale_a.rs"), "pub fn a() { let _ = 1; }\n")?;
+        fs::write(root.join("src/stale_b.rs"), "pub fn b() { let _ = 2; }\n")?;
+        fs::remove_file(root.join("src/missing.rs"))?;
+
+        // top_project_memories_summary prioritizes fresh over stale and caps stale to at most 1 slot.
+        let summary = top_project_memories_summary(&root, 4);
+        assert_eq!(summary.total_count, 6);
+        assert_eq!(summary.stale_count, 4);
+        assert_eq!(summary.items.len(), 3, "2 fresh + at most 1 stale slot");
+        assert!(!summary.items[0].stale);
+        assert!(!summary.items[1].stale);
+        assert!(summary.items[2].stale);
+
+        // memories_for_files ranks pitfall ahead of convention regardless of importance.
+        let file_hits = memories_for_files(&root, &["./src/fresh.rs".into()], &["pitfall", "convention"], 2);
+        assert_eq!(file_hits.len(), 2);
+        assert_eq!(file_hits[0].kind, "pitfall");
+        assert_eq!(file_hits[1].kind, "convention");
+
+        // audit reports stale, missing, and duplicates.
+        let audit = execute(MemoryInput {
+            action: "audit".into(),
+            root: Some(root.clone()),
+            ..Default::default()
+        })?;
+        assert_eq!(audit["summary"]["total"], 6);
+        assert_eq!(audit["summary"]["fresh"], 2);
+        assert_eq!(audit["summary"]["stale"], 3);
+        assert_eq!(audit["summary"]["missing"], 1);
+        assert!(audit["summary"]["duplicate_pairs"].as_u64().unwrap() >= 1);
+
+        // export emits grouped markdown.
+        let exported = execute(MemoryInput {
+            action: "export".into(),
+            root: Some(root.clone()),
+            ..Default::default()
+        })?;
+        let md = exported["markdown"].as_str().unwrap();
+        assert!(md.contains("## pitfall"), "{md}");
+        assert!(md.contains("Fresh Pitfall"), "{md}");
+        assert!(md.contains("[stale]"), "{md}");
+
+        // prune dry-run previews without deleting.
+        let missing_id = m1["id"].as_i64().unwrap();
+        let stale_id = s1["id"].as_i64().unwrap();
+        let dry = execute(MemoryInput {
+            action: "prune".into(),
+            root: Some(root.clone()),
+            ids: Some(vec![stale_id]),
+            prune_missing: Some(true),
+            apply: Some(false),
+            ..Default::default()
+        })?;
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["count"], 2);
+
+        // prune apply deletes both memories and FTS entries.
+        let applied = execute(MemoryInput {
+            action: "prune".into(),
+            root: Some(root.clone()),
+            ids: Some(vec![stale_id]),
+            prune_missing: Some(true),
+            apply: Some(true),
+            ..Default::default()
+        })?;
+        assert_eq!(applied["dry_run"], false);
+        assert_eq!(applied["deleted_count"], 2);
+
+        let after_stats = execute(MemoryInput {
+            action: "stats".into(),
+            root: Some(root.clone()),
+            ..Default::default()
+        })?;
+        assert_eq!(after_stats["project_memories"], 4);
+        // Verify deleted missing note is gone from FTS recall too.
+        let gone_recall = execute(MemoryInput {
+            action: "recall".into(),
+            root: Some(root.clone()),
+            query: Some("Deleted Module Note".into()),
+            ..Default::default()
+        })?;
+        assert!(
+            gone_recall["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["id"].as_i64() != Some(missing_id))
+        );
 
         unsafe {
             std::env::remove_var("OMP_MEMORY_DB");

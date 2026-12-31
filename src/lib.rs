@@ -26,6 +26,7 @@ pub mod minimize;
 pub mod output_budget;
 pub mod path_guard;
 pub mod read_ledger;
+pub mod redact;
 pub mod repo_index;
 pub mod session_start;
 pub mod setup;

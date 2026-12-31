@@ -59,45 +59,48 @@ const DEFAULT_TEXT_LINE_LIMIT: usize = 250;
 pub struct SmartReadInput {
     /// Absolute project root.
     pub root: PathBuf,
-    /// Relative file path (omit only for `ledger_action`).
+    /// Relative file path.
     #[serde(default)]
     pub file: Option<PathBuf>,
-    /// Line ranges/tail: `"1-40"`, `"1-20,80-120,-15"`, `"100-200:raw"`.
+    /// Line ranges/tail (e.g. `"1-40,-15"`, `"10-20:raw"`).
     #[serde(default)]
     pub selector: Option<String>,
     /// 1-based start line.
     #[serde(default)]
     pub start_line: Option<usize>,
-    /// 1-based inclusive end line.
+    /// 1-based end line.
     #[serde(default)]
     pub end_line: Option<usize>,
-    /// Stamp `[path#TAG]` hashline header (default: true).
+    /// Hashline header (default true).
     #[serde(default)]
     pub hashline: Option<bool>,
-    /// `jq` filter for `.json`/`.jsonl`.
+    /// `jq` filter for JSON/JSONL.
     #[serde(default)]
     pub json_query: Option<String>,
-    /// Read-only SQL for `.sqlite`/`.db` (omit for schema).
+    /// Read-only SQL for SQLite.
     #[serde(default)]
     pub sqlite_query: Option<String>,
-    /// Member path in `.zip`/`.tar`/`.tar.gz` (omit to list).
+    /// Archive member path.
     #[serde(default)]
     pub archive_member: Option<String>,
-    /// 1-based PDF page selector (e.g. `"1-3,7"`).
+    /// PDF page selector (e.g. `"1-3,7"`).
     #[serde(default)]
     pub pages: Option<String>,
-    /// Max rows/items (default: 50).
+    /// Max rows/items (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Bypass ReadLedger cache (default: false).
+    /// Bypass ReadLedger cache.
     #[serde(default)]
     pub force: Option<bool>,
-    /// Return unified diff on change if smaller (default: true).
+    /// Unified diff on change (default true).
     #[serde(default)]
     pub diff_only: Option<bool>,
-    /// ReadLedger utility: `"status"` or `"clear"`.
+    /// ReadLedger: `"status"`|`"clear"`.
     #[serde(default)]
     pub ledger_action: Option<String>,
+    /// Redact secrets/`.env` (default true).
+    #[serde(default)]
+    pub redact_secrets: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,7 +219,7 @@ pub fn execute(
     }
 
     // 6. Default text/code file with multi-range selector + hashline + ReadLedger
-    read_text_file(&abs, &display, &input, ledger, edit_store)
+    read_text_file(&root, &abs, &display, &input, ledger, edit_store)
 }
 
 fn resolve_readable_file(root: &Path, input: &Path) -> Result<(PathBuf, String)> {
@@ -261,6 +264,7 @@ fn resolve_readable_file_with_spills_dir(
 }
 
 fn read_text_file(
+    root: &Path,
     abs: &Path,
     display: &str,
     input: &SmartReadInput,
@@ -288,15 +292,41 @@ fn read_text_file(
     let raw = read_utf8_file(abs, MAX_READ_BYTES)?;
     let (_, without_bom) = strip_bom(&raw);
     let normalized = normalize_to_lf(without_bom);
+    let do_redact =
+        input.redact_secrets.unwrap_or(true) && !crate::redact::is_redaction_disabled_by_env();
+    let redacted_full = if do_redact {
+        Some(crate::redact::redact_secrets(&normalized, display))
+    } else {
+        None
+    };
+    let effective_text: &str = match redacted_full.as_ref() {
+        Some(r) if r.count > 0 => &r.text,
+        _ => &normalized,
+    };
     let want_raw = selector_is_raw(input.selector.as_deref());
     let (lines, has_trailing_nl): (Vec<&str>, bool) = if want_raw {
-        split_raw_lines(&normalized)
-    } else if normalized.is_empty() {
+        split_raw_lines(effective_text)
+    } else if effective_text.is_empty() {
         (Vec::new(), false)
     } else {
         // Keep `split('\n')` in numbered/hashline mode to match `omp-edit` line numbering.
-        (normalized.split('\n').collect(), normalized.ends_with('\n'))
+        (
+            effective_text.split('\n').collect(),
+            effective_text.ends_with('\n'),
+        )
     };
+    let raw_lines_for_diff: Option<Vec<&str>> = redacted_full
+        .as_ref()
+        .filter(|r| r.count > 0)
+        .map(|_| {
+            if want_raw {
+                split_raw_lines(&normalized).0
+            } else if normalized.is_empty() {
+                Vec::new()
+            } else {
+                normalized.split('\n').collect()
+            }
+        });
     let total_lines = lines.len();
 
     let (ranges, is_raw, capped_notice) = resolve_requested_ranges(
@@ -305,9 +335,11 @@ fn read_text_file(
         input.end_line,
         total_lines,
     )?;
+    let capped_notice = capped_notice.map(|_| default_cap_notice_for_file(display, total_lines));
     let use_hashline = input.hashline.unwrap_or(true) && !is_raw;
 
     let mut seen_lines: Vec<u32> = Vec::new();
+    let mut redacted_in_slice = 0usize;
     let mut body = String::new();
     for (idx, &(start, end)) in ranges.iter().enumerate() {
         if idx > 0 {
@@ -325,6 +357,11 @@ fn read_text_file(
         for line_no in start..=end {
             seen_lines.push(line_no as u32);
             let line = lines[line_no - 1];
+            if let Some(ref orig_lines) = raw_lines_for_diff
+                && orig_lines.get(line_no - 1).copied() != Some(line)
+            {
+                redacted_in_slice += 1;
+            }
             if is_raw {
                 body.push_str(line);
                 if line_no < total_lines || has_trailing_nl {
@@ -336,13 +373,18 @@ fn read_text_file(
         }
     }
 
-    let rendered = if use_hashline {
-        let tag = if let Some(store) = edit_store {
-            store.record(&Location::Disk(abs.to_path_buf()), &normalized, Some(&seen_lines))
+    let mut rendered = if use_hashline {
+        let mut out = if redacted_in_slice > 0 {
+            // Never register redacted content into EditStore so hashline edits cannot write `[REDACTED]` to disk.
+            format!("[{display}#REDACTED] ({total_lines} lines)\n{body}")
         } else {
-            omp_edit::store::file_hash(&normalized)
+            let tag = if let Some(store) = edit_store {
+                store.record(&Location::Disk(abs.to_path_buf()), &normalized, Some(&seen_lines))
+            } else {
+                omp_edit::store::file_hash(&normalized)
+            };
+            format!("[{display}#{tag}] ({total_lines} lines)\n{body}")
         };
-        let mut out = format!("[{display}#{tag}] ({total_lines} lines)\n{body}");
         if let Some(note) = capped_notice {
             out.push_str(&note);
         }
@@ -355,9 +397,34 @@ fn read_text_file(
         out
     };
 
+    if redacted_in_slice > 0 {
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        let _ = writeln!(
+            rendered,
+            "[omp-redact: {redacted_in_slice} secret line(s) redacted; pass redact_secrets=false for raw]"
+        );
+    }
+
+    if !is_raw {
+        let pitfalls =
+            crate::memory::memories_for_files(root, &[display.to_owned()], &["pitfall"], 1);
+        if let Some(p) = pitfalls.first() {
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            let _ = writeln!(
+                rendered,
+                "[omp-memory pitfall #{}] {}: {}",
+                p.id, p.title, p.snippet
+            );
+        }
+    }
+
     if let Some(ledger) = ledger {
         let view_key = format!(
-            "smart_read:sel={:?}:start={:?}:end={:?}:hl={use_hashline}:raw={is_raw}",
+            "smart_read:sel={:?}:start={:?}:end={:?}:hl={use_hashline}:raw={is_raw}:redact={do_redact}",
             input.selector, input.start_line, input.end_line
         );
         return Ok(ledger
@@ -516,6 +583,17 @@ fn read_large_text_ranged(
         }
     }
 
+    let do_redact =
+        input.redact_secrets.unwrap_or(true) && !crate::redact::is_redaction_disabled_by_env();
+    let mut redacted_count = 0usize;
+    let body = if do_redact {
+        let r = crate::redact::redact_secrets(&body, display);
+        redacted_count = r.count;
+        r.text
+    } else {
+        body
+    };
+
     let mut out = if is_raw {
         body
     } else {
@@ -524,6 +602,15 @@ fn read_large_text_ranged(
             (file_len as f64) / (1024.0 * 1024.0)
         )
     };
+    if redacted_count > 0 {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "[omp-redact: {redacted_count} secret(s) redacted; pass redact_secrets=false for raw]"
+        );
+    }
     if capped {
         let _ = writeln!(
             out,
@@ -1315,11 +1402,37 @@ fn split_raw_lines(text: &str) -> (Vec<&str>, bool) {
     (trimmed.split('\n').collect(), has_trailing_nl)
 }
 
+fn is_tree_sitter_code_file(display: &str) -> bool {
+    matches!(
+        Path::new(display)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some(
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "c"
+                | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "kt" | "vue"
+                | "sh" | "bash" | "zsh"
+        )
+    )
+}
+
 fn default_cap_notice(total_lines: usize) -> String {
     format!(
         "... [showing lines 1-{DEFAULT_TEXT_LINE_LIMIT} of {total_lines}; pass selector (e.g. \"{}-{total_lines}\" or \"-50\") or use code_summary/code_outline]\n",
         DEFAULT_TEXT_LINE_LIMIT + 1
     )
+}
+
+fn default_cap_notice_for_file(display: &str, total_lines: usize) -> String {
+    if total_lines > 300 && is_tree_sitter_code_file(display) {
+        format!(
+            "... [showing lines 1-{DEFAULT_TEXT_LINE_LIMIT} of {total_lines}; pass selector (e.g. \"{}-{total_lines}\" or \"-50\"); tip: use code_summary or code_outline for full structure]\n",
+            DEFAULT_TEXT_LINE_LIMIT + 1
+        )
+    } else {
+        default_cap_notice(total_lines)
+    }
 }
 
 /// Parse OMP-style multi-range / tail line selectors (e.g. `"1-40,120-160,-20"`, `"-50"`, `"10-25:raw"`).
@@ -1515,6 +1628,7 @@ mod tests {
             force: None,
             diff_only: None,
             ledger_action: None,
+            redact_secrets: None,
         }
     }
 
@@ -1883,6 +1997,166 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("escapes project root"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn smart_read_attaches_pitfall_hint_once_and_skips_raw_mode() -> Result<()> {
+        let _guard = crate::memory::MEMORY_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/tricky.rs"), "pub fn tricky() -> i32 { 1 }\n")?;
+        let root = root.canonicalize()?;
+        let mem_db = tmp.path().join("sr_mem.sqlite");
+        unsafe {
+            std::env::set_var("OMP_MEMORY_DB", &mem_db);
+        }
+
+        crate::memory::execute(crate::memory::MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Tricky Lock Order".into()),
+            content: Some("Acquire lock A before lock B.".into()),
+            kind: Some("pitfall".into()),
+            files: Some(vec!["src/tricky.rs".into()]),
+            importance: Some(0.9),
+            ..Default::default()
+        })?;
+
+        let ledger = ReadLedger::new();
+        let first = execute(
+            SmartReadInput {
+                root: root.clone(),
+                file: Some(PathBuf::from("src/tricky.rs")),
+                selector: None,
+                start_line: None,
+                end_line: None,
+                hashline: Some(true),
+                json_query: None,
+                sqlite_query: None,
+                archive_member: None,
+                pages: None,
+                limit: None,
+                force: None,
+                diff_only: None,
+                ledger_action: None,
+                redact_secrets: None,
+            },
+            Some(&ledger),
+            None,
+        )?;
+        assert!(
+            first.contains("[omp-memory pitfall #"),
+            "first read should attach pitfall hint: {first}"
+        );
+        assert!(first.contains("Tricky Lock Order"), "{first}");
+
+        // Second identical read hits ReadLedger UNCHANGED capsule without repeating hint.
+        let second = execute(
+            SmartReadInput {
+                root: root.clone(),
+                file: Some(PathBuf::from("src/tricky.rs")),
+                selector: None,
+                start_line: None,
+                end_line: None,
+                hashline: Some(true),
+                json_query: None,
+                sqlite_query: None,
+                archive_member: None,
+                pages: None,
+                limit: None,
+                force: None,
+                diff_only: None,
+                ledger_action: None,
+                redact_secrets: None,
+            },
+            Some(&ledger),
+            None,
+        )?;
+        assert!(second.contains("UNCHANGED"), "{second}");
+        assert!(!second.contains("[omp-memory pitfall"), "{second}");
+
+        // `:raw` mode never appends extra hint lines.
+        let raw = execute(
+            SmartReadInput {
+                root,
+                file: Some(PathBuf::from("src/tricky.rs")),
+                selector: Some("1-1:raw".into()),
+                start_line: None,
+                end_line: None,
+                hashline: Some(false),
+                json_query: None,
+                sqlite_query: None,
+                archive_member: None,
+                pages: None,
+                limit: None,
+                force: Some(true),
+                diff_only: None,
+                ledger_action: None,
+                redact_secrets: None,
+            },
+            Some(&ledger),
+            None,
+        )?;
+        assert_eq!(raw, "pub fn tricky() -> i32 { 1 }\n");
+
+        unsafe {
+            std::env::remove_var("OMP_MEMORY_DB");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smart_read_redacts_secrets_isolates_ledger_and_protects_edit_store() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        fs::write(
+            root.join(".env"),
+            "PORT=8080\nAPI_KEY=super_secret_token_999\n",
+        )?;
+
+        let ledger = ReadLedger::new();
+        let store = EditStore::new();
+
+        // Default read redacts `.env`, does not register in EditStore, and emits notice.
+        let redacted = execute(base_input(root.clone(), ".env"), Some(&ledger), Some(&store))?;
+        assert!(redacted.contains("[.env#REDACTED]"), "{redacted}");
+        assert!(redacted.contains("PORT=8080"), "{redacted}");
+        assert!(redacted.contains("API_KEY=[REDACTED:22chars]"), "{redacted}");
+        assert!(!redacted.contains("super_secret_token_999"), "{redacted}");
+        assert!(redacted.contains("[omp-redact:"), "{redacted}");
+        assert!(
+            store
+                .head_hash(&Location::Disk(root.join(".env")))
+                .is_none(),
+            "EditStore must not record redacted content"
+        );
+
+        // Explicit `redact_secrets: false` bypasses the redacted ReadLedger view_key and returns raw value.
+        let mut raw_in = base_input(root.clone(), ".env");
+        raw_in.redact_secrets = Some(false);
+        let raw_out = execute(raw_in, Some(&ledger), Some(&store))?;
+        assert!(raw_out.contains("API_KEY=super_secret_token_999"), "{raw_out}");
+        assert!(!raw_out.contains("[omp-redact:"), "{raw_out}");
+        assert!(
+            store
+                .head_hash(&Location::Disk(root.join(".env")))
+                .is_some(),
+            "raw read may register EditStore tag"
+        );
+
+        // Large code file (>300 lines) includes code_summary/code_outline structure tip.
+        let big = (1..=320)
+            .map(|i| format!("pub fn f_{i}() -> usize {{ {i} }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(root.join("big.rs"), big)?;
+        let big_out = execute(base_input(root, "big.rs"), None, None)?;
+        assert!(
+            big_out.contains("tip: use code_summary or code_outline for full structure"),
+            "{big_out}"
+        );
         Ok(())
     }
 }

@@ -561,7 +561,9 @@ pub fn resolve_lsp_position(
         if let Some(line_num) = line {
             let nearest = find_nearest_symbol_lines(&lines, line_num, &pattern);
             if nearest.is_empty() {
-                bail!("symbol '{sym_spec}' not found on line {line_num}; occurs nowhere in the file");
+                let hint = describe_partial_name(&lines, sym, line_num)
+                    .unwrap_or_else(|| "occurs nowhere in the file".to_owned());
+                bail!("symbol '{sym_spec}' not found on line {line_num}; {hint}");
             }
             let joined = nearest
                 .iter()
@@ -570,6 +572,9 @@ pub fn resolve_lsp_position(
                 .join(", ");
             let label = if nearest.len() == 1 { "line" } else { "lines" };
             bail!("symbol '{sym_spec}' not found on line {line_num}; nearest: {label} {joined}");
+        }
+        if let Some(hint) = describe_partial_name(&lines, sym, 1) {
+            bail!("symbol '{sym_spec}' not found in document; {hint}");
         }
         bail!("symbol '{sym_spec}' not found in document");
     }
@@ -586,6 +591,41 @@ pub fn resolve_lsp_position(
     }
     let first_non_ws = row.find(|c: char| !c.is_whitespace()).unwrap_or(0);
     Ok((line_num - 1, utf8_col_to_utf16(row, first_non_ws)))
+}
+
+const MAX_SUGGESTED_NAME_LENGTH: usize = 100;
+
+/// For a symbol name that only appears inside longer identifiers, return a hint naming
+/// the nearest longer identifier (ignoring >100-char hashes/minified blobs).
+fn describe_partial_name(lines: &[&str], symbol: &str, target_line_1based: u32) -> Option<String> {
+    let part = symbol.to_lowercase();
+    if part.is_empty() {
+        return None;
+    }
+    let mut nearest: Option<(String, u32, u32)> = None;
+    for (idx, text) in lines.iter().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let dist = line_no.abs_diff(target_line_1based);
+        if let Some((_, _, best_dist)) = nearest
+            && dist >= best_dist
+        {
+            continue;
+        }
+        if !text.to_lowercase().contains(&part) {
+            continue;
+        }
+        let word = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .find(|w| {
+                !w.is_empty()
+                    && w.chars().count() <= MAX_SUGGESTED_NAME_LENGTH
+                    && w.to_lowercase().contains(&part)
+            });
+        if let Some(name) = word {
+            nearest = Some((name.to_owned(), line_no, dist));
+        }
+    }
+    nearest.map(|(name, line, _)| format!("only part of \"{name}\" on line {line}"))
 }
 
 fn find_nearest_symbol_lines(lines: &[&str], target_line_1based: u32, pattern: &str) -> Vec<u32> {
@@ -785,5 +825,43 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err4.contains("occurs nowhere in the file"), "{err4}");
+    }
+
+    #[test]
+    fn resolve_lsp_position_describes_partial_name_and_skips_long_blobs() {
+        let err_line = resolve_lsp_position(
+            "fn compute_score_v1() {}\nlet x = 1;\nfn compute_score_v2() {}\n",
+            Some(3),
+            None,
+            Some("compute_score"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_line.contains("only part of \"compute_score_v2\" on line 3"),
+            "{err_line}"
+        );
+
+        let err_doc = resolve_lsp_position(
+            "let a = 1;\nfn handle_request_timeout() {}\n",
+            None,
+            None,
+            Some("request_timeout"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_doc.contains("only part of \"handle_request_timeout\" on line 2"),
+            "{err_doc}"
+        );
+
+        let long_blob = format!("let s = \"{}needle{}\";\n", "a".repeat(60), "b".repeat(60));
+        let err_blob = resolve_lsp_position(&long_blob, Some(1), None, Some("needle"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_blob.contains("occurs nowhere in the file"),
+            "should ignore >100-char token: {err_blob}"
+        );
     }
 }

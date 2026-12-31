@@ -85,7 +85,7 @@ impl OmpMcpServer {
 #[tool_router]
 impl OmpMcpServer {
     #[tool(
-        description = "Zero-embedding incremental Tree-sitter repo index (AST-chunk BM25F + CJK + PageRank). Actions: `search` (RRF fused), `map`, `symbols`, `rank`, `references`, `refresh`, `status`, `clear`.",
+        description = "Incremental Tree-sitter repo index (BM25F + CJK + PageRank): `search`, `map`, `symbols`, `rank`, `references`, `blast_radius`, `refresh`, `status`, `clear`.",
         annotations(read_only_hint = true)
     )]
     async fn repo_index(&self, Parameters(input): Parameters<RepoIndexInput>) -> CallToolResult {
@@ -98,7 +98,7 @@ impl OmpMcpServer {
     }
 
     #[tool(
-        description = "Multi-source reader with ReadLedger dedup/delta-diff and `[path#TAG]` hashline snapshots: line selectors (`1-40,-20`), `jaq` JSON/JSONL, read-only SQLite, `.zip`/`.tar.gz`, PDF->Markdown, `.ipynb`, and `ledger_action`.",
+        description = "Multi-source reader with ReadLedger dedup/diff, secret redaction (`redact_secrets`), and `[path#TAG]` hashline: selectors, `jaq` JSON, SQLite, archives, PDF, `.ipynb`, `ledger_action`.",
         annotations(read_only_hint = true)
     )]
     async fn smart_read(&self, Parameters(input): Parameters<SmartReadInput>) -> CallToolResult {
@@ -224,7 +224,7 @@ impl OmpMcpServer {
     }
 
     #[tool(
-        description = "Cross-session SQLite FTS5 memory with blake3 file staleness (`stale_files`). Actions: `retain`, `recall`, `list`, `edit`, `forget`, `stats`."
+        description = "Cross-session SQLite FTS5 memory with blake3 staleness: `retain`, `recall`, `list`, `edit`, `forget`, `stats`, `audit`, `prune`, `export`."
     )]
     async fn memory(&self, Parameters(input): Parameters<MemoryInput>) -> CallToolResult {
         let res = tokio::task::spawn_blocking(move || memory::execute(input))
@@ -271,7 +271,7 @@ impl ServerHandler for OmpMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("omp-toolkit", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Full-power Oh My Pi MCP server (14 tools, universal <=8.5 KB inline spill budgeting): start large-repo exploration with `repo_index` (`map`, `symbols`, `rank`, `references`), use `smart_read` (selectors/JSON/SQLite/archives/PDF/notebooks + `[path#TAG]` hashline) and `code_summary`/`code_outline` (all wired to session ReadLedger to prevent repeat reads), `ast_grep`/`ast_edit` for structural search & refactors, `batch_edit` (`hunks` or `omp-edit` `hashline`/`apply_patch` + auto-generated guard + inline `verify`), `lsp` for IDE semantics, `shell` for persistent/batch Bash 5.3 with auto-minimizer, `eval` for persistent Python/JS Code Mode with `omp.*` helpers, `memory` for cross-session project notes with `blake3` staleness checks, `debug` for live DAP debugging, `minimize_output`, and `git_conflicts`.",
+                "Full-power Oh My Pi MCP server (14 tools, universal <=8.5 KB inline spill budgeting): start exploration with `repo_index` (`search`, `map`, `symbols`, `rank`, `references`, `blast_radius`), use `smart_read` (selectors/JSON/SQLite/archives/PDF/notebooks + secret redaction + `[path#TAG]` hashline) and `code_summary`/`code_outline` (all wired to session ReadLedger), `ast_grep`/`ast_edit` for structural search & refactors, `batch_edit` (`hunks` or `omp-edit` modes + auto-generated guard + file-bound `memory_hints` + inline `verify`), `lsp` for IDE semantics, `shell` for persistent/batch Bash 5.3 with auto-minimizer, `eval` for persistent Python/JS Code Mode with `omp.*`, `memory` (`retain`/`recall`/`audit`/`prune`/`export` with `blake3` staleness), `debug` for live DAP, `minimize_output`, and `git_conflicts`.",
             )
     }
 }

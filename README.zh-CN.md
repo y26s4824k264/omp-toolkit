@@ -16,17 +16,17 @@
 
 | MCP 工具 | 读写模式 | 抽取自 OMP (`v19.8.14`) 及 v2.2 扩展核心能力 |
 | --- | --- | --- |
-| `repo_index` | 只读（外部缓存） | **零 Embedding 增量 Tree-sitter 仓库索引**（SQLite+FTS5 缓存于仓库外，`mtime`+`blake3` 毫秒级跳过）：一站式多路 RRF **混合检索**（`search`，融合 AST 语法块 BM25F + 中文 CJK Bigram + 符号 + 零等待热态 LSP）、Personalized PageRank **架构 Repo Map**（`map`）、跨仓符号秒查（`symbols`）、AST 块 **BM25F 文件与片段排序**（`rank`）与免 LSP 静态跨文件引用（`references`）。 |
-| `smart_read` | 只读 | **多源智能读取 + 会话 ReadLedger 防重读/增量 Diff** + `[path#TAG]` 哈希锚点：支持多段/尾部行选择器（`1-40,120-160,-20`）、进程内 `jaq` JSON/JSONL 切片、只读 SQLite 表结构/`SELECT`、`.zip`/`.tar`/`.tar.gz` 成员缓存读取、原生 `pdf-inspector` PDF 转 Markdown 与 `.ipynb` 单元格投影。 |
+| `repo_index` | 只读（外部缓存） | **零 Embedding 增量 Tree-sitter 仓库索引**（SQLite+FTS5 缓存于仓库外，`mtime`+`blake3` 毫秒级跳过）：一站式多路 RRF **混合检索**（`search`，融合 AST 语法块 BM25F + 中文 CJK Bigram + 符号 + 零等待热态 LSP）、Personalized PageRank **架构 Repo Map**（`map`）、跨仓符号秒查（`symbols`）、AST 块 **BM25F 文件与片段排序**（`rank`）、免 LSP 静态跨文件引用（`references`）与确定性变更影响面分析（**`blast_radius`**）。 |
+| `smart_read` | 只读 | **多源智能读取 + 会话 ReadLedger 防重读/增量 Diff** + 自动敏感凭证/私钥/`.env` 脱敏（`redact_secrets`）+ 文件级 pitfall 提醒 + `[path#TAG]` 哈希锚点：支持多段/尾部行选择器（`1-40,120-160,-20`）、进程内 `jaq` JSON/JSONL 切片、只读 SQLite 表结构/`SELECT`、`.zip`/`.tar`/`.tar.gz` 成员缓存读取、原生 `pdf-inspector` PDF 转 Markdown 与 `.ipynb` 单元格投影。 |
 | `code_summary` | 只读 | Tree-sitter AST 智能折叠阅读（`unfold_until_lines`）+ **精准语法块展开（`block_line`）**，接入会话 **ReadLedger**（防重复吐代码）与可选 `hashline: true` 锚点。 |
 | `code_outline` | 只读 | Tree-sitter 毫秒级符号大纲，无需等待 LSP 启动，接入会话 **ReadLedger**。 |
 | `ast_grep` | 只读 | 全仓并行 AST 结构搜索（`omp-ast` + `omp-xfs`），自动遵守 `.gitignore`/worktree exclude、自动推断语言、多 pattern、元变量捕获与分页。 |
 | `ast_edit` | 默认预览 | 全仓并行 AST 结构化改写，改写后强制 tree-sitter 语法校验；默认 `apply: false` 返回 diff，`apply: true` 原子写盘。 |
-| `batch_edit` | 多文件原子编辑 | 支持默认 `hunks` 模式及上游 `omp-edit` 5 模式（`hashline`/`apply_patch`/`patch`/`replace`/`sloppy` + 持久 `@register` 剪贴板）、默认开启自动生成文件守卫（`allow_generated`）、`.ipynb` 透明编辑、CRLF 保留、`±50` 行漂移恢复及内联 `verify`。 |
+| `batch_edit` | 多文件原子编辑 | 支持默认 `hunks` 模式及上游 `omp-edit` 5 模式（`hashline`/`apply_patch`/`patch`/`replace`/`sloppy` + 持久 `@register` 剪贴板）、默认开启自动生成文件守卫（`allow_generated`）、文件级 `memory_hints` 自动预警、`.ipynb` 透明编辑、CRLF 保留、`±50` 行漂移恢复及内联 `verify`。 |
 | `lsp` | 常驻连接池 | 跨平台常驻 LSP 连接池（自动同步磁盘改写、`$/progress` 感知、安全开关、空闲自动休眠），内置 55 种服务器配置，支持 14 项语义操作。 |
 | `shell` | 持久 + 并发批跑 | 满血嵌入式 Bash 5.3 / Zsh 5.9 引擎（`omp-shell` + `omp-builtins`），支持持久会话、单次并发最多 12 条 `commands`、自动输出压缩、`<=8.5 KB` 溢盘、AST 危险命令拦截与 Git 变更追踪。 |
 | `eval` | 持久 Code Mode | 跨平台持久 Python 3 / JavaScript (Bun/Node) REPL，通过鉴权回环桥暴露 `ROOT` 与全部 `omp.*`（含 `repo_index`、`smart_read`、`memory`）。 |
-| `memory` | SQLite FTS5 | 跨会话项目与全局知识记忆库（借鉴 `mnemopi`）：支持 `camelCase`/词干/中文分词召回、重要度 × 时效 × BM25 排序，以及基于 `blake3` 的 **`stale_files` 过期自动告警**（启动时由 `SessionStart` 自动带出高优先级记忆）。 |
+| `memory` | SQLite FTS5 | 跨会话项目与全局知识记忆库（借鉴 `mnemopi`）：支持 `camelCase`/词干/中文分词召回、重要度 × 时效 × BM25 排序、基于 `blake3` 的 **`stale_files` 过期检测与 `SessionStart` 过期降权**，以及 **`audit` 体检**、默认预览的 **`prune` 批量清理** 与 Markdown **`export` 导出**。 |
 | `debug` | 常驻多会话 | 跨平台常驻多会话 DAP 调试器，内置 OMP 14 种适配器配置（stdio & TCP socket）。 |
 | `minimize_output` | 只读 | 基于 `omp-shell::minimizer` 的命令输出压缩器（20+ Rust 过滤器 + 67 条 TOML 管道）。 |
 | `git_conflicts` | 默认预览 | 并行扫描全仓 2-way 与 diff3 3-way Git 冲突标记并结构化解决，保留 CRLF，默认 diff 预览。 |

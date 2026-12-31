@@ -218,11 +218,13 @@ pub async fn execute_with_full_state(
     let mut files_changed = 0usize;
     let mut files_failed = 0usize;
     let mut changed_paths: Vec<PathBuf> = Vec::new();
+    let mut target_rel_paths: Vec<String> = Vec::with_capacity(outcomes.len());
 
     for outcome in outcomes {
         match outcome {
             StageOutcome::Failed { display, error } => {
                 files_failed += 1;
+                target_rel_paths.push(display.clone());
                 results.push(json!({
                     "path": display,
                     "status": "error",
@@ -230,6 +232,7 @@ pub async fn execute_with_full_state(
                 }));
             }
             StageOutcome::Ready(staged) => {
+                target_rel_paths.push(staged.display.clone());
                 let changed = staged.created || staged.before != staged.after;
                 let mut new_tag: Option<String> = None;
                 if !dry_run && changed {
@@ -318,7 +321,27 @@ pub async fn execute_with_full_state(
         payload["lsp_diagnostics"] = diag;
     }
 
+    attach_memory_hints(&root, &target_rel_paths, &mut payload);
+
     Ok(payload)
+}
+
+fn attach_memory_hints(root: &Path, target_rel_paths: &[String], payload: &mut Value) {
+    let hints = crate::memory::memories_for_files(root, target_rel_paths, &["pitfall", "convention"], 2);
+    if !hints.is_empty() {
+        payload["memory_hints"] = json!(
+            hints
+                .into_iter()
+                .map(|m| json!({
+                    "id": m.id,
+                    "kind": m.kind,
+                    "title": m.title,
+                    "snippet": m.snippet,
+                    "stale": m.stale,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -627,6 +650,16 @@ async fn execute_omp_edit_mode(
     {
         response["lsp_diagnostics"] = diag;
     }
+
+    let target_rel_paths: Vec<String> = response["results"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("path").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    attach_memory_hints(root, &target_rel_paths, &mut response);
 
     Ok(response)
 }
@@ -1461,6 +1494,112 @@ mod tests {
         .to_string();
         assert!(err.contains("closest line(s): L2:"), "{err}");
         pool.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn batch_edit_attaches_file_bound_memory_hints_on_dry_run_and_write() -> Result<()> {
+        let _guard = crate::memory::MEMORY_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir()?;
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir)?;
+        let root = resolve_root(&repo_dir)?;
+        let mem_db = tmp.path().join("be_mem.sqlite");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/guarded.rs"), "pub fn val() -> i32 { 1 }\n")?;
+        fs::write(root.join("src/plain.rs"), "pub fn other() -> i32 { 1 }\n")?;
+        unsafe {
+            std::env::set_var("OMP_MEMORY_DB", &mem_db);
+        }
+
+        crate::memory::execute(crate::memory::MemoryInput {
+            action: "retain".into(),
+            root: Some(root.clone()),
+            title: Some("Guarded File Pitfall".into()),
+            content: Some("Always keep val() non-zero.".into()),
+            kind: Some("pitfall".into()),
+            files: Some(vec!["src/guarded.rs".into()]),
+            importance: Some(0.9),
+            ..Default::default()
+        })?;
+
+        let pool = ShellPool::new();
+        // Dry-run on guarded file surfaces memory_hints before writing.
+        let dry = execute(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                dry_run: Some(true),
+                edits: vec![FileEditSpec {
+                    path: PathBuf::from("src/guarded.rs"),
+                    hunks: Some(vec![EditHunk {
+                        target: "1".into(),
+                        replacement: "2".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: None,
+                    }]),
+                    create: None,
+                    overwrite: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(dry["memory_hints"][0]["title"], "Guarded File Pitfall");
+
+        // Actual write also includes memory_hints.
+        let written = execute(
+            &pool,
+            BatchEditInput {
+                root: root.clone(),
+                edits: vec![FileEditSpec {
+                    path: PathBuf::from("src/guarded.rs"),
+                    hunks: Some(vec![EditHunk {
+                        target: "1".into(),
+                        replacement: "2".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: None,
+                    }]),
+                    create: None,
+                    overwrite: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(written["memory_hints"][0]["title"], "Guarded File Pitfall");
+
+        // File with no bound memory omits `memory_hints` completely.
+        let plain = execute(
+            &pool,
+            BatchEditInput {
+                root,
+                dry_run: Some(true),
+                edits: vec![FileEditSpec {
+                    path: PathBuf::from("src/plain.rs"),
+                    hunks: Some(vec![EditHunk {
+                        target: "1".into(),
+                        replacement: "2".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: None,
+                    }]),
+                    create: None,
+                    overwrite: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert!(plain.get("memory_hints").is_none());
+
+        pool.shutdown_all().await;
+        unsafe {
+            std::env::remove_var("OMP_MEMORY_DB");
+        }
         Ok(())
     }
 }

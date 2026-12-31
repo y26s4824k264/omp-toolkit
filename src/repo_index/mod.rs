@@ -10,6 +10,7 @@
 //! - `references`: fast static cross-file symbol usages without waiting for LSP
 //! - `refresh` / `status` / `clear`: cache inspection and maintenance
 
+pub mod blast;
 pub mod db;
 pub mod extract;
 pub mod rank;
@@ -35,36 +36,36 @@ use crate::{
 pub struct RepoIndexInput {
     /// Absolute project root.
     pub root: PathBuf,
-    /// `search`, `map`, `symbols`, `rank`, `references`, `refresh`, `status`, or `clear`.
+    /// `search`|`map`|`symbols`|`rank`|`references`|`blast_radius`|`refresh`|`status`|`clear`.
     pub action: String,
-    /// Subdirectory/file prefix inside `root`.
+    /// Subdirectory/file prefix.
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Query for `search`/`symbols`/`rank`, or symbol for `references`.
+    /// Query, symbol (`references`), or base ref (`blast_radius`).
     #[serde(default)]
     pub query: Option<String>,
-    /// Explicit keywords for `search`/`rank`.
+    /// Explicit keywords (`search`/`rank`).
     #[serde(default)]
     pub keywords: Option<Vec<String>>,
-    /// Symbol kind filter (`function`, `struct`, `class`, `method`, etc.).
+    /// Symbol kind filter.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Language filters (e.g. `["rust", "ts", "go", "vue"]`).
+    /// Language filters (e.g. `["rust","ts"]`).
     #[serde(default)]
     pub languages: Option<Vec<String>>,
-    /// Exported/public symbols only (`search`/`symbols`).
+    /// Exported symbols only.
     #[serde(default)]
     pub exported_only: Option<bool>,
-    /// Relative paths to boost in `map`.
+    /// Boosted/target files (`map`/`blast_radius`).
     #[serde(default)]
     pub focus_files: Option<Vec<String>>,
-    /// Topic/keywords to boost in `map`.
+    /// Topic to boost in `map`.
     #[serde(default)]
     pub focus_query: Option<String>,
-    /// Incremental sync before query (default: true).
+    /// Incremental sync first (default true).
     #[serde(default)]
     pub refresh: Option<bool>,
-    /// Max hits (`search`:10, `symbols`:20, `rank`:6, `map`:80).
+    /// Max hits.
     #[serde(default)]
     pub limit: Option<usize>,
     /// Inline byte budget (1000..=8200).
@@ -299,8 +300,26 @@ pub fn execute_with_warm_lsp(
             }
             Ok(res)
         }
+        "blast_radius" => {
+            let limit = input.limit.unwrap_or(15).clamp(1, 50);
+            let max_bytes = input.max_bytes.unwrap_or(7_500).clamp(1_000, 8_200);
+            let mut res = blast::analyze_blast_radius(
+                &conn,
+                &root,
+                input.query.as_deref(),
+                input.focus_files.as_deref(),
+                scope_prefix.as_deref(),
+                input.languages.as_deref(),
+                limit,
+                max_bytes,
+            )?;
+            if let Some(stats) = sync_stats {
+                res["sync_ms"] = json!(stats.elapsed_ms);
+            }
+            Ok(res)
+        }
         other => bail!(
-            "unsupported repo_index action '{other}'; expected one of: search, map, symbols, rank, references, refresh, status, clear"
+            "unsupported repo_index action '{other}'; expected one of: search, map, symbols, rank, references, blast_radius, refresh, status, clear"
         ),
     }
 }
@@ -313,11 +332,11 @@ pub fn read_cached_map_hint(workspace_dir: &Path, max_bytes: usize) -> Option<St
 }
 
 #[cfg(test)]
+pub(super) static INDEX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static INDEX_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn repo_index_map_symbols_rank_references_and_incremental_sync() -> Result<()> {

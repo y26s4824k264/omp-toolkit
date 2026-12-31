@@ -194,15 +194,16 @@ Maintains an external SQLite+FTS5 AST-chunk, symbol & import cache under `~/.cac
 - `symbols`: sub-millisecond cross-repo symbol lookup (exact/prefix/camelCase/CJK/FTS5, filterable by `kind`, `exported_only`, `path`, `languages`).
 - `rank`: `<5ms` AST-chunk BM25F file & passage window ranking (`query` / `keywords`, reading only top-K winning files from disk).
 - `references`: fast static cross-file symbol usages without LSP startup (uncapped up to 4,096 unique identifiers per file).
+- `blast_radius`: deterministic change impact analysis over uncommitted VCS diffs (or `query: "HEAD~1"` / `"staged"`, or explicit `focus_files`), mapping modified diff lines to AST symbols, external callers, affected test files, and file-bound `memory` warnings.
 - `refresh` / `status` / `clear`: cache maintenance.
 
-**CLI**: `omp-toolkit index search --query "ReadLedger diff"`, `omp-toolkit index map --root . --focus-query "repo_index"`, `omp-toolkit index symbols --query "OmpMcpServer"`
+**CLI**: `omp-toolkit index search --query "ReadLedger diff"`, `omp-toolkit index blast_radius --root .`, `omp-toolkit index map --root . --focus-query "repo_index"`, `omp-toolkit index symbols --query "OmpMcpServer"`
 
 ---
 
 ## 13. `smart_read` — Multi-Source Selector Reader & Session ReadLedger
 
-Unified reader wired to the shared session `ReadLedger` (returns compact `UNCHANGED` capsules or `UPDATED DIFF` deltas on repeats; `force: true` bypasses) and `EditStore` (`[path#TAG]` hashline snapshots):
+Unified reader wired to the shared session `ReadLedger` (returns compact `UNCHANGED` capsules or `UPDATED DIFF` deltas on repeats; `force: true` bypasses), automatic line-invariant secret/private-key/`.env` redaction (`redact_secrets`, default `true`, env override `OMP_DISABLE_REDACT=1`), file-bound `pitfall` memory hints, and `EditStore` (`[path#TAG]` hashline snapshots; skipped whenever a slice is redacted):
 - Multi-range & tail line selectors (`selector: "1-40,120-160,-20"`, `":raw"`).
 - In-process `jaq` JSON / JSONL queries (`json_query`).
 - Read-only SQLite schema & `SELECT` inspection (`sqlite_query`).
@@ -211,17 +212,17 @@ Unified reader wired to the shared session `ReadLedger` (returns compact `UNCHAN
 - Jupyter `.ipynb` clean cell projection.
 - `ledger_action`: `"status"` or `"clear"`.
 
-**CLI**: `omp-toolkit read Cargo.toml --selector "1-20"`, `omp-toolkit read data.json --json-query ".items[0]"`
+**CLI**: `omp-toolkit read Cargo.toml --selector "1-20"`, `omp-toolkit read .env --no-redact`, `omp-toolkit read data.json --json-query ".items[0]"`
 
 ---
 
 ## 14. `memory` — Cross-Session SQLite FTS5 Project & Global Memory
 
-Inspired by upstream `mnemopi`: persists architecture, convention, pitfall, decision, workflow, and fact notes in `~/.cache/omp-toolkit/memory.sqlite` (`OMP_MEMORY_DB` override), with `camelCase`/stem/CJK recall, `project` / `project_and_global` / `global` scopes, and automatic **`blake3` `stale_files`** detection when attached source files change.
+Inspired by upstream `mnemopi`: persists architecture, convention, pitfall, decision, workflow, and fact notes in `~/.cache/omp-toolkit/memory.sqlite` (`OMP_MEMORY_DB` override), with `camelCase`/stem/CJK recall, `project` / `project_and_global` / `global` scopes, automatic **`blake3` `stale_files`** detection, `SessionStart` stale demotion, and file-bound `memory_hints` surfaced in `batch_edit`, `smart_read`, and `repo_index(blast_radius)`.
 
-**Actions**: `retain`, `recall`, `list`, `edit`, `forget`, `stats`.
+**Actions**: `retain`, `recall`, `list`, `edit`, `forget`, `stats`, `audit` (stale/missing/unused/duplicate health check), `prune` (dry-run default; `apply: true` deletes), `export` (grouped Markdown).
 
-**CLI**: `omp-toolkit memory retain --title "..." --content "..." --file src/lib.rs`, `omp-toolkit memory recall --query "..."`
+**CLI**: `omp-toolkit memory retain --title "..." --content "..." --file src/lib.rs`, `omp-toolkit memory audit`, `omp-toolkit memory prune --prune-missing [--apply]`, `omp-toolkit memory export > notes.md`
 
 ---
 

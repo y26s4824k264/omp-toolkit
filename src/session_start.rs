@@ -820,12 +820,16 @@ fn collect_nested_agents_md(workspace_dir: &Path) -> Option<String> {
 }
 
 fn collect_project_memory_summary(workspace_dir: &Path) -> Option<String> {
-    let briefs = memory::top_project_memories(workspace_dir, 4);
-    if briefs.is_empty() {
+    let summary = memory::top_project_memories_summary(workspace_dir, 4);
+    if summary.items.is_empty() && summary.stale_count == 0 {
         return None;
     }
     let mut lines = vec!["Memory:".to_owned()];
-    for b in briefs {
+    let mut shown_stale = 0usize;
+    for b in summary.items {
+        if b.stale {
+            shown_stale += 1;
+        }
         let stale_tag = if b.stale { " [stale]" } else { "" };
         if b.snippet.is_empty() {
             lines.push(format!("  - [{}] {}{}", b.kind, b.title, stale_tag));
@@ -835,6 +839,12 @@ fn collect_project_memory_summary(workspace_dir: &Path) -> Option<String> {
                 b.kind, b.title, stale_tag, b.snippet
             ));
         }
+    }
+    let hidden_stale = summary.stale_count.saturating_sub(shown_stale);
+    if hidden_stale > 0 {
+        lines.push(format!(
+            "  (+{hidden_stale} stale memories; run memory(action=\"audit\") to refresh or prune)"
+        ));
     }
     Some(lines.join("\n"))
 }
@@ -1082,6 +1092,70 @@ mod tests {
         unsafe {
             env::remove_var("OMP_MEMORY_DB");
             env::remove_var("OMP_HOOK_STATE_DIR");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn session_start_demotes_stale_memories_and_shows_audit_hint() {
+        let _guard = crate::memory::MEMORY_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/a.rs"), "fn a() {}\n").unwrap();
+        fs::write(ws.join("src/b.rs"), "fn b() {}\n").unwrap();
+        fs::write(ws.join("src/c.rs"), "fn c() {}\n").unwrap();
+        fs::write(ws.join("src/fresh.rs"), "fn fresh() {}\n").unwrap();
+        let ws = ws.canonicalize().unwrap();
+
+        let mem_db = tmp.path().join("ss_mem.sqlite");
+        unsafe {
+            env::set_var("OMP_MEMORY_DB", &mem_db);
+        }
+
+        for (title, file) in [
+            ("Stale Note A", "src/a.rs"),
+            ("Stale Note B", "src/b.rs"),
+            ("Stale Note C", "src/c.rs"),
+        ] {
+            memory::execute(memory::MemoryInput {
+                action: "retain".into(),
+                root: Some(ws.clone()),
+                title: Some(title.into()),
+                content: Some("old info".into()),
+                kind: Some("architecture".into()),
+                files: Some(vec![file.into()]),
+                importance: Some(0.95),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        memory::execute(memory::MemoryInput {
+            action: "retain".into(),
+            root: Some(ws.clone()),
+            title: Some("Fresh Pitfall".into()),
+            content: Some("keep this invariant".into()),
+            kind: Some("pitfall".into()),
+            files: Some(vec!["src/fresh.rs".into()]),
+            importance: Some(0.7),
+            ..Default::default()
+        })
+        .unwrap();
+
+        fs::write(ws.join("src/a.rs"), "fn a_v2() {}\n").unwrap();
+        fs::write(ws.join("src/b.rs"), "fn b_v2() {}\n").unwrap();
+        fs::write(ws.join("src/c.rs"), "fn c_v2() {}\n").unwrap();
+
+        let snap = build_workspace_snapshot(&ws).await.expect("snapshot");
+        assert!(snap.contains("Fresh Pitfall"), "{snap}");
+        assert!(
+            snap.contains("(+2 stale memories; run memory(action=\"audit\") to refresh or prune)"),
+            "{snap}"
+        );
+        assert!(snap.len() <= MAX_SNAPSHOT_BYTES);
+
+        unsafe {
+            env::remove_var("OMP_MEMORY_DB");
         }
     }
 }

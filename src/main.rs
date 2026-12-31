@@ -141,9 +141,9 @@ enum Command {
         #[arg(long)]
         verify_timeout: Option<u64>,
     },
-    /// Zero-embedding incremental Tree-sitter repository index (`search`, `map`, `symbols`, `rank`, `references`, `refresh`, `status`, `clear`).
+    /// Zero-embedding incremental Tree-sitter repository index (`search`, `map`, `symbols`, `rank`, `references`, `blast_radius`, `refresh`, `status`, `clear`).
     Index {
-        /// Action: `search`, `map`, `symbols`, `rank`, `references`, `refresh`, `status`, or `clear`.
+        /// Action: `search`, `map`, `symbols`, `rank`, `references`, `blast_radius`, `refresh`, `status`, or `clear`.
         action: String,
         #[arg(long)]
         path: Option<PathBuf>,
@@ -200,14 +200,20 @@ enum Command {
         force: bool,
         #[arg(long)]
         ledger_action: Option<String>,
+        /// Disable automatic secret/private-key/`.env` redaction.
+        #[arg(long)]
+        no_redact: bool,
     },
-    /// Cross-session SQLite FTS5 project & global knowledge memory (`retain`, `recall`, `list`, `edit`, `forget`, `stats`).
+    /// Cross-session SQLite FTS5 project & global knowledge memory (`retain`, `recall`, `list`, `edit`, `forget`, `stats`, `audit`, `prune`, `export`).
     Memory {
         action: String,
         #[arg(long)]
         scope: Option<String>,
         #[arg(long)]
         id: Option<i64>,
+        /// Comma-separated or repeated memory IDs for `prune`.
+        #[arg(long = "ids", value_delimiter = ',')]
+        ids: Vec<i64>,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -226,6 +232,18 @@ enum Command {
         query: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
+        /// Apply deletions in `prune` (defaults to dry-run preview).
+        #[arg(long)]
+        apply: bool,
+        /// Age threshold in days for `audit` / `prune`.
+        #[arg(long)]
+        older_than_days: Option<u64>,
+        /// Include memories whose tracked files are all missing on disk (`prune`).
+        #[arg(long)]
+        prune_missing: bool,
+        /// Include memories with stale files (`prune`).
+        #[arg(long)]
+        prune_stale: bool,
     },
     /// Run a single LSP action (for warm reuse across turns, use `omp-toolkit mcp`).
     Lsp {
@@ -397,7 +415,9 @@ fn main() -> Result<()> {
                 .thread_stack_size(8 * 1024 * 1024)
                 .build()
                 .context("initialize tokio runtime")?;
-            rt.block_on(async_main())
+            let res = rt.block_on(async_main());
+            rt.shutdown_timeout(std::time::Duration::from_millis(150));
+            res
         })
         .context("spawn 16 MiB main thread")?;
     match handle.join() {
@@ -752,6 +772,7 @@ async fn async_main() -> Result<()> {
             limit,
             force,
             ledger_action,
+            no_redact,
         } => {
             let out = smart_read::execute(
                 SmartReadInput {
@@ -769,6 +790,7 @@ async fn async_main() -> Result<()> {
                     force: Some(force),
                     diff_only: None,
                     ledger_action,
+                    redact_secrets: Some(!no_redact),
                 },
                 None,
                 None,
@@ -780,6 +802,7 @@ async fn async_main() -> Result<()> {
             action,
             scope,
             id,
+            ids,
             title,
             content,
             kind,
@@ -789,7 +812,12 @@ async fn async_main() -> Result<()> {
             importance,
             query,
             limit,
+            apply,
+            older_than_days,
+            prune_missing,
+            prune_stale,
         } => {
+            let is_export = action.trim().eq_ignore_ascii_case("export");
             let val = memory::execute(MemoryInput {
                 action,
                 root: Some(root),
@@ -804,8 +832,17 @@ async fn async_main() -> Result<()> {
                 importance,
                 query,
                 limit,
+                apply: Some(apply),
+                ids: (!ids.is_empty()).then_some(ids),
+                older_than_days,
+                prune_missing: prune_missing.then_some(true),
+                prune_stale: prune_stale.then_some(true),
             })?;
-            println!("{}", serde_json::to_string_pretty(&val)?);
+            if is_export && let Some(md) = val["markdown"].as_str() {
+                print!("{md}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
             Ok(())
         }
         Command::Lsp {
